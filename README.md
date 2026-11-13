@@ -153,9 +153,15 @@ export REPO_URL=https://github.com/<you>/<repo>
 The script creates or updates a **free** web service, waits for it to become healthy, and prints
 the live URL. It never creates a paid resource.
 
-> **Free-tier reality:** Render free services spin down when idle and cold-start on the next
-> request (expect ~50 s). The app tolerates this — it resumes tasks from durable checkpoints on
-> startup — but a task cannot *progress* while the instance is asleep. The UI states this.
+> **Free-tier reality (verified in Render's docs):** free web services spin down when idle and
+> cold-start on the next request (expect ~50 s). The app tolerates this — it resumes tasks from
+> its SQLite checkpoints on startup — but a task cannot *progress* while the instance is asleep.
+> Also, **a persistent disk requires a paid service** ("You can attach a persistent disk to a
+> paid Render web service"). On the free tier the server filesystem is ephemeral, so the SQLite
+> checkpoints are lost on a redeploy. This is acceptable because the phone's IndexedDB is the
+> permanent record, but it means in-flight tasks do not survive a restart on the free tier. For
+> durable cloud checkpoints, run the Dockerfile on any host with a persistent volume (mount it at
+> `/data`), or upgrade the Render instance and attach a disk at `/data`.
 
 ### Any host / your own machine
 

@@ -1,6 +1,16 @@
-# Render Blueprint. Free plan note: free web services spin down when idle and
-# cold-start on the next request. The app tolerates this by resuming tasks from
-# durable checkpoints, but tasks cannot progress while the instance is asleep.
+# Render Blueprint (free tier).
+#
+# Documented limits this file is written around:
+#   - Free web services spin down when idle and cold-start on the next request.
+#     The app resumes tasks from its SQLite checkpoints on startup, but a task
+#     cannot PROGRESS while the instance is asleep.
+#   - A persistent disk requires a PAID service ("You can attach a persistent
+#     disk to a paid Render web service"). So no disk is requested here: on the
+#     free tier the server filesystem is ephemeral and the SQLite file is lost on
+#     redeploy or restart. The phone's IndexedDB is the permanent record, which
+#     is the point of the design. If you want the cloud checkpoints to survive a
+#     restart too, either upgrade to a paid instance and add a disk mounted at
+#     /data, or deploy the Dockerfile on any host with a persistent volume.
 services:
   - type: web
     name: ai-business-operator
@@ -28,7 +38,3 @@ services:
         sync: false
       - key: OPENALEX_API_KEY
         sync: false
-    disk:
-      name: operator-data
-      mountPath: /data
-      sizeGB: 1

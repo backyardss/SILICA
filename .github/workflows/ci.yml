@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements.txt
+      - name: Unit tests
+        run: python3 tests/test_unit.py
+
+  acceptance:
+    runs-on: ubuntu-latest
+    needs: unit
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements.txt
+      - name: Start the server
+        env:
+          OPERATOR_TOKEN: ci-test-token-not-a-secret-000000000000
+          DATA_DIR: ${{ github.workspace }}/ci-data
+          COOKIE_SECURE: "0"
+        run: |
+          mkdir -p "$DATA_DIR"
+          nohup ./run.sh > server.log 2>&1 &
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8000/api/health && break
+            sleep 2
+          done
+      - name: Acceptance tests
+        env:
+          OPERATOR_TOKEN: ci-test-token-not-a-secret-000000000000
+        run: python3 tests/acceptance.py http://127.0.0.1:8000
+      - name: Server log on failure
+        if: failure()
+        run: tail -100 server.log

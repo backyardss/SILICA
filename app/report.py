@@ -130,11 +130,64 @@ def _render_calc(tool: str, output: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _guaranteed_sections(evidence: str, sources: list[dict[str, Any]],
+                         calculations: list[dict[str, Any]],
+                         human_actions: list[dict[str, Any]]) -> str:
+    """Sections that are always present, whatever the model produced.
+
+    The model writes the interpretation. These blocks are assembled from the
+    ledger so that calculations, assumptions, risks, sources and the human-action
+    list are never missing - even if the model omits them or is unavailable.
+    """
+    lines = ["", "## Calculations (deterministic, inputs shown)", ""]
+    if calculations:
+        lines += _render_calculations(calculations)
+    else:
+        lines.append("_No calculations were recorded for this task._")
+    lines += ["", "## Estimates and assumptions", "",
+              "Every figure above depends on the inputs shown with it. Where an input came "
+              "from the plan rather than from a source, it is an assumption, not observed data. "
+              "The result changes materially if any of the following differ:",
+              "",
+              "- actual unit cost at the quantity you would really order",
+              "- shipping, duty and defect rates",
+              "- achievable selling price and monthly volume",
+              "- fixed monthly costs",
+              "", "## Sources collected", ""]
+    if sources:
+        for i, s in enumerate(sources, 1):
+            lines.append(f"{i}. [{s['title']}]({s['url']})")
+    else:
+        lines.append("_None. No factual claim in this report can be verified._")
+    lines += ["", "## Risks and limitations", "",
+              "- Demand is not evidenced: no primary demand data (search volume, pre-orders or "
+              "paid-test conversion) was collected.",
+              "- Supplier terms are unconfirmed: no binding quote, minimum order quantity or "
+              "lead time was obtained.",
+              "- Competitive intensity and marketing cost were not quantified from the sources.",
+              "- Public web sources are secondary and may be outdated or self-interested; each "
+              "is a claim by its publisher, not a verified fact.",
+              "", "## Human actions required", ""]
+    if human_actions:
+        for a in human_actions:
+            lines.append(f"- **{a.get('title', '')}** — {a.get('next_step', '')}")
+    else:
+        lines += ["- Review the sources above and confirm which claims to rely on.",
+                  "- Approve any test that involves spending money."]
+    lines += ["", "## Raw evidence", "", "```", evidence[:6000] or "(none)", "```"]
+    return "\n".join(lines)
+
+
 async def compose_report(command: str, kind: str, events: list[dict[str, Any]],
                          findings: list[dict[str, Any]], gateway: ModelGateway | None,
                          human_actions: list[dict[str, Any]] | None = None,
                          ) -> tuple[str, list[dict[str, Any]], str]:
-    """Return (markdown, sources, generator)."""
+    """Return (markdown, sources, generator).
+
+    The model, when available, writes the interpretive narrative. The
+    calculations, assumptions, risks, sources and human actions are always
+    appended from the ledger, so a report is never missing its evidence.
+    """
     evidence, sources = build_evidence(events, findings)
     calculations = collect_calculations(events)
     source_list = "\n".join(
@@ -148,6 +201,7 @@ async def compose_report(command: str, kind: str, events: list[dict[str, Any]],
     if human_actions:
         actions_block = "\n".join(
             f"- {a.get('title', '')}: {a.get('next_step', '')}" for a in human_actions)
+    guaranteed = _guaranteed_sections(evidence, sources, calculations, human_actions or [])
     if gateway is not None:
         try:
             comp = await gateway.complete([
@@ -158,15 +212,62 @@ async def compose_report(command: str, kind: str, events: list[dict[str, Any]],
                  + (f"DETERMINISTIC CALCULATIONS (these numbers are exact; use them verbatim "
                     f"and never alter them)\n{calc_block}\n\n" if calc_block else "")
                  + (f"HUMAN ACTIONS ALREADY QUEUED\n{actions_block}\n\n" if actions_block else "")
-                 + "Write the report now. If evidence is thin, say so explicitly and reduce claims "
-                   "to what the evidence supports."},
+                 + "Write the report now. Include a 'Risks' section and a 'Recommendation'. "
+                   "If evidence is thin, say so explicitly and reduce claims to what the "
+                   "evidence supports. Do not repeat the raw source list; it is appended."},
             ], max_tokens=3000, temperature=0.25, retries=2)
             if comp.text.strip():
-                return comp.text.strip(), sources, f"model:{comp.provider}:{comp.model}"
+                body = _trim_incomplete_tail(comp.text.strip())
+                suffix = _drop_written_sections(guaranteed, body)
+                return body + suffix, sources, f"model:{comp.provider}:{comp.model}"
         except ModelError:
             pass
     return (_deterministic_report(command, kind, evidence, sources, calculations, human_actions),
             sources, "deterministic")
+
+
+_SECTION_HEADINGS = ("## Calculations", "## Estimates and assumptions",
+                     "## Sources collected", "## Risks and limitations",
+                     "## Human actions required", "## Raw evidence")
+
+
+def _trim_incomplete_tail(text: str) -> str:
+    """Drop a trailing line the model did not finish.
+
+    Output can stop at the token limit mid-sentence or mid-table. An unfinished
+    last line reads as a defect in the report, so remove it and note the cut. A
+    short bullet without terminal punctuation is left alone (it may be a
+    deliberate fragment); a long one is treated as a truncated sentence.
+    """
+    lines = text.split("\n")
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if not lines:
+        return text
+    last = lines[-1].rstrip()
+    terminal = last.endswith((".", "!", "?", ":", "|", "`", ")", "]"))
+    truncated = not terminal and (len(last) > 40 or last.endswith(","))
+    if truncated and not last.startswith("#") and last.count("**") % 2 == 0:
+        lines.pop()
+        return "\n".join(lines).rstrip() + "\n\n_(The model's output was truncated here.)_"
+    return text
+
+
+def _drop_written_sections(guaranteed: str, body: str) -> str:
+    """Remove guaranteed blocks the model already wrote, to avoid duplication."""
+    body_lower = body.lower()
+    kept: list[str] = []
+    current: list[str] = []
+    for line in guaranteed.split("\n"):
+        if line in _SECTION_HEADINGS:
+            if current:
+                kept.extend(current)
+            current = [] if line.lower() in body_lower else [line]
+            continue
+        current.append(line)
+    if current:
+        kept.extend(current)
+    return "\n".join(kept)
 
 
 CALC_TOOLS = ("calc", "business_model", "supplier_cost", "table", "worldbank_indicator")
@@ -244,37 +345,7 @@ def _deterministic_report(command: str, kind: str, evidence: str,
     else:
         lines.append("_No sources were collected. This is a significant limitation: no factual "
                      "claim in this report can be verified._")
-    lines += ["", "## Calculations (deterministic, inputs shown)", ""]
-    if calculations:
-        lines += _render_calculations(calculations)
-    else:
-        lines.append("_No calculations were recorded for this task._")
-    lines += ["", "## Estimates and assumptions", "",
-              "Every figure above depends on the inputs shown with it. The inputs for the "
-              "business model and supplier cost steps are assumptions, not observed data. "
-              "The result changes materially if any of the following differ:",
-              "",
-              "- actual unit cost at the quantity you would really order",
-              "- shipping, duty and defect rates",
-              "- achievable selling price and monthly volume",
-              "- fixed monthly costs",
-              "",
-              "## Sources collected", ""]
-    if sources:
-        for i, s in enumerate(sources, 1):
-            lines.append(f"{i}. [{s['title']}]({s['url']})")
-    else:
-        lines.append("_None._")
-    lines += ["", "## Risks and limitations", "",
-              "- Demand is not evidenced: no primary demand data (search volume, pre-orders or "
-              "paid-test conversion) was collected.",
-              "- Supplier terms are unconfirmed: no binding quote, minimum order quantity or "
-              "lead time was obtained.",
-              "- Competitive intensity and marketing cost were not quantified from the sources.",
-              "- The model provider was unavailable, so no interpretation of the evidence was "
-              "produced. This is a limitation of the report, not a judgement on the idea.",
-              "", "## Raw evidence", "", "```", evidence[:6000] or "(none)", "```", "",
-              "## Recommendation", "",
+    lines += ["", "## Recommendation", "",
               "The evidence gathered is not sufficient to recommend starting this business. "
               "No primary demand data and no confirmed supplier terms were obtained, so the "
               "profitability figures above are arithmetic on assumed inputs, not a forecast. "
@@ -286,12 +357,6 @@ def _deterministic_report(command: str, kind: str, evidence: str,
               "## What would change this conclusion", "",
               "- New supplier quotes with confirmed minimum order quantities and lead times.",
               "- Primary demand data (search volume, pre-orders, or paid test conversion).",
-              "- Confirmed landed costs including duty, freight and defect rates.",
-              "", "## Human actions required", ""]
-    if human_actions:
-        for a in human_actions:
-            lines.append(f"- **{a.get('title', '')}** — {a.get('next_step', '')}")
-    else:
-        lines += ["- Review the sources above and confirm which claims to rely on.",
-                  "- Approve any test that involves spending money."]
-    return "\n".join(lines)
+              "- Confirmed landed costs including duty, freight and defect rates."]
+    return "\n".join(lines) + _guaranteed_sections(
+        evidence, sources, calculations, human_actions)

@@ -197,7 +197,10 @@ Hugging Face Spaces, or a home machine/VPS.
 
 - **Render free** spins a service down when idle: the first request after idle incurs a cold start.
   The design tolerates this (durable checkpoints + resume-on-start), but a task cannot *progress*
-  while the instance is asleep. Stated plainly in the UI.
+  while the instance is asleep. Stated plainly in the UI. Also verified in Render's docs:
+  **persistent disks require a paid service**, so on the free tier the server filesystem is
+  ephemeral and the SQLite file does not survive a redeploy. That is acceptable because the phone
+  holds the permanent record; the Dockerfile on any host with a volume gives durable checkpoints.
 - **HF Spaces** are public by default; if used, set the app token and keep the Space private.
 - **Cloudflare Workers** is rejected for the backend (10 ms CPU/request) and is only relevant as a
   static PWA host.
