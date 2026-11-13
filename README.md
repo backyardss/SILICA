@@ -83,13 +83,19 @@ reconnect. The app says so plainly and never pretends otherwise.
 
 ## The five screens
 
+The interface is a mission-control dashboard, not a chat box: you give a goal, watch
+progress, inspect evidence, and handle only the decisions that need you.
+
 | Screen | What it is for |
 |---|---|
-| **Command** | Type a goal, choose a task kind, pick or create a project, submit. "Preview plan" shows the steps that *would* run, without running them. Recent tasks show state (queued / running / waiting for approval / completed / failed) and per-task controls. |
-| **Project** | The objective, each task's plan with step status, generated files, findings with source URLs, and the project's human actions. |
-| **Ledger** | Every event: tool calls, sources, results, errors, retries, approvals, model usage. Searchable and filterable by level. Distinguishes proposed, attempted, succeeded, verified and awaiting-approval actions. |
+| **Home** | A large goal box, then a glance: how many tasks are running, how many need your action, how many projects are active, each active project's progress, and recent work. "Preview plan" shows the steps that *would* run, without running them. |
+| **Projects** | The objective, each task's plan with step status, generated files, findings with source URLs, and the project's human actions. Per-task controls (pause, resume, cancel, retry). |
 | **Actions** | The human-action queue. Each item says what is needed, why, the evidence, the exact next step, any draft, the estimated cost and risk. You can start, complete, block or dismiss each one and attach a note. |
+| **Memory** | Every event: tool calls, sources, results, errors, retries, approvals, model usage. Searchable and filterable by level. Distinguishes proposed, attempted, succeeded, verified and awaiting-approval actions. Saved locally, readable offline. |
 | **Settings** | Model providers, tool permissions, worker pause, usage and cost, storage and sync status, backup/export/import, privacy preferences, and Android install steps. |
+
+The bottom navigation is Home, Projects, Actions, Memory, Settings. The sign-in screen
+explains what the operator token is and how to read it back from the server.
 
 ---
 
