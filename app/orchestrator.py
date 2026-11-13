@@ -232,12 +232,7 @@ class Orchestrator:
 
         # Enforce permissions at execution time as well as at planning time.
         if not self._permissions().get(tool.name, tool.default_enabled):
-            self.store.update_step(step["id"], status="skipped",
-                                   error="tool disabled by operator")
-            self.store.emit(task["project_id"], task["id"], step["id"], "step.skipped",
-                            tool=tool.name, level="warning",
-                            summary=f"Skipped {tool.name}: disabled in tool permissions",
-                            verification="skipped")
+            self._record_tool_disabled(task, step, tool)
             return
 
         # A tool that reaches outside the app is gated on the operator's consent.
@@ -335,6 +330,33 @@ class Orchestrator:
         if not result.ok:
             self._maybe_retry(task, step, tool.name, result.error or "failed")
 
+    def _record_tool_disabled(self, task: dict[str, Any], step: dict[str, Any],
+                              tool: Tool) -> None:
+        """A tool that is off is held, not skipped silently.
+
+        The step stays in the plan as `blocked` and a human-action item records how
+        to switch the tool on, so the operator can see that the step exists and what
+        it needs. Retry re-runs it once the tool is enabled.
+        """
+        creds = ", ".join(tool.requires_credentials) or "no credentials, but the tool is off"
+        self.store.update_step(
+            step["id"], status="blocked", error=f"{tool.name} is disabled in tool permissions",
+            finished_at=time.time())
+        self.store.emit(task["project_id"], task["id"], step["id"], "step.blocked",
+                        tool=tool.name, level="warning", verification="skipped",
+                        summary=f"Held {tool.name}: disabled in tool permissions")
+        self.store.add_human_action(
+            task["project_id"], task_id=task["id"],
+            title=f"Enable the '{tool.name}' tool",
+            description=(f"'{step['title']}' is waiting because {tool.name} is switched off. "
+                         f"The rest of the task ran; this step will run once the tool is on."),
+            why=f"{tool.name} is disabled in Settings → Tool permissions. It {tool.description}",
+            next_step=(f"Turn on '{tool.name}' in Settings → Tool permissions"
+                       + (f" and provide {creds}" if tool.requires_credentials else "")
+                       + ", then press Retry on this task."),
+            risk="Review the tool's effects before enabling it; effectful tools act outside this app.",
+            est_cost="Free to enable. Any spend the tool itself makes is separate and never automatic.")
+
     def _record_step_failure(self, task: dict[str, Any], step: dict[str, Any],
                              tool: str, error: str) -> None:
         self.store.update_step(step["id"], status="failed", error=error,
@@ -408,6 +430,11 @@ class Orchestrator:
         for s in self.store.list_steps(task_id):
             if s["status"] in ("failed", "retrying"):
                 self.store.update_step(s["id"], status="pending", error=None, attempts=0)
+            elif s["status"] == "blocked":
+                # A blocked step is waiting on the operator. Retry is them saying they
+                # have done their part, so clear the hold and try again.
+                self.store.update_step(s["id"], status="pending", error=None,
+                                       approval_status="not_required")
             elif s.get("approval_status") == "rejected":
                 # A retry is a fresh decision: the step goes back to needing approval
                 # rather than staying refused.

@@ -848,3 +848,42 @@ def test_blocked_step_is_not_a_failure():
     task = store.get_task(t["id"])
     assert task["state"] == "completed"
     assert "waiting on you" in task["result_summary"]
+
+
+def test_launch_steps_stay_visible_when_tools_are_disabled():
+    """The operator must see that going live is the next step, not a plan that
+    silently stops at 'here is a folder'."""
+    from app.planner import build_plan
+    reg = Registry()
+    plan, _ = build_plan("build a website for selling linen shirts", "web_build",
+                         reg, {}, 12)  # nothing enabled beyond defaults
+    tools = [s["tool"] for s in plan]
+    assert "push_to_github" in tools
+    assert "deploy_render" in tools
+
+
+def test_disabled_effectful_tool_is_held_not_run():
+    """A disabled tool must never execute; the step is held and the operator is told."""
+    from app.orchestrator import Orchestrator
+    s, store, reg, gw = _fresh()
+    # push_to_github is effectful and off by default. Force it on in the plan by
+    # using the web_build template, which keeps effectful steps visible.
+    orch = Orchestrator(s, store, reg, gw)
+    p = store.create_project("P", "")
+    t = orch.submit(p["id"], "build a website for selling linen shirts", kind="web_build")
+
+    async def _run_until_held():
+        # Run a bounded number of steps; stop as soon as a blocked step appears.
+        for _ in range(40):
+            await orch.run_task(t["id"])
+            if store.blocked_steps(t["id"]):
+                break
+
+    asyncio.run(_run_until_held())
+    blocked = store.blocked_steps(t["id"])
+    assert blocked, "expected a held step for the disabled launch tool"
+    held_tools = {b["tool"] for b in blocked}
+    assert "push_to_github" in held_tools, held_tools
+    # Every held step must name what to do about it.
+    titles = {a["title"] for a in store.list_human_actions(project_id=p["id"])}
+    assert any("push_to_github" in x for x in titles), titles

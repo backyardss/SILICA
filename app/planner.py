@@ -296,9 +296,22 @@ def build_plan(command: str, kind: str, registry: Registry, permissions: dict[st
     else:
         raw = general_fallback_plan(command)
         source = "fallback_no_model"
-    filtered = [s for s in raw
-                if registry.get(s["tool"]) is not None
-                and permissions.get(s["tool"], registry.get(s["tool"]).default_enabled)]
+    # The web_build launch steps are the point of the command, so they stay in the
+    # plan even while their tool is still disabled: the operator needs to see that
+    # going live is the next step, and what to switch on. Execution is still
+    # refused by the runtime gate, which marks the step blocked and records the
+    # exact action needed — so a disabled tool can never actually run.
+    keep_effectful = kind == "web_build"
+
+    def _keep(s: dict[str, Any]) -> bool:
+        tool = registry.get(s["tool"])
+        if tool is None:
+            return False
+        if permissions.get(s["tool"], tool.default_enabled):
+            return True
+        return keep_effectful and tool.effects
+
+    filtered = [s for s in raw if _keep(s)]
     # Re-map dependencies onto the filtered list, keeping the graph consistent.
     kept = {i: n for n, s in enumerate(filtered) for i, orig in enumerate(raw)
             if orig is s}

@@ -220,6 +220,7 @@ async def submit_command(body: CommandCreate, request: Request, _: str = Depends
 
     # Let the wording choose the plan when the caller did not specify one, so the
     # operator does not have to know which template a command needs.
+    from .planner import classify_command
     kind = body.kind if body.kind and body.kind != "general" else classify_command(body.command)
     task = orch.submit(project_id, body.command, kind=kind, priority=body.priority,
                        client_task_id=body.client_task_id)
@@ -275,7 +276,10 @@ async def preview_command(body: CommandCreate, request: Request,
     settings: Settings = request.app.state.settings
     orch: Orchestrator = request.app.state.orchestrator
     perms = orch._permissions()
-    plan, source = build_plan(body.command, body.kind, request.app.state.registry,
+    # Classify the same way submit does, so the preview shows the plan that will
+    # actually run rather than the generic one.
+    kind = body.kind if body.kind and body.kind != "general" else classify_command(body.command)
+    plan, source = build_plan(body.command, kind, request.app.state.registry,
                               perms, settings.max_steps)
     steps = []
     for i, s in enumerate(plan):
@@ -516,7 +520,6 @@ async def connectors_status(request: Request, _: str = Depends(require_session))
     Read-only and credential-free: it reports whether each environment variable is
     present, never the value.
     """
-    settings: Settings = request.app.state.settings
     registry = request.app.state.registry
     tool = registry.get("connector_status")
     services = []

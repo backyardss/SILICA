@@ -61,6 +61,11 @@ If a service has no credential yet, the step is marked **waiting on you**, not f
 already built and the rest of the task still completes. Add the credential and approve the step
 again and it runs for real.
 
+The launch steps stay **visible in the plan** even while their tool is still switched off, so the
+plan never looks like it stops at "here is a folder". Each held step carries a human-action item
+naming the exact switch to flip, and **Retry** re-runs it once you have. A disabled tool is never
+executed — it is held.
+
 ---
 
 ## Connect-and-launch tools
