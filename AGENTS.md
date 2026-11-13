@@ -94,6 +94,22 @@ otherwise block-buffered when redirected to a file.
   The bundled "Estimates and assumptions" block is dropped only when the model wrote both.
 - The report tail can stop mid-sentence at the model's token limit.
   `report._trim_incomplete_tail` removes the unfinished last line and notes the cut.
+- `classify_command` was imported inside the preview endpoint only, so `POST /api/commands`
+  raised `NameError` and returned 500 for any command submitted with the default kind. The
+  unit suite called the orchestrator directly and never saw it. Test the HTTP path, not just
+  the class.
+- A disabled tool used to make the plan filter *drop* its step silently, so "build me a
+  website" produced a plan that stopped at "here is a folder" and never mentioned deployment.
+  The `web_build` template now keeps effectful steps visible; the runtime gate marks them
+  `blocked` and queues a human-action item. Execution is still refused, so a disabled tool
+  can never run — visibility and execution are separate decisions.
+- A missing credential is not a failure. Tools return `missing_credential` in their output;
+  the orchestrator marks the step `blocked`, which does not fail the task, does not stall
+  dependents, and is excluded from `required_step_failed()`. Reporting it as `failed` would
+  tell the operator a working build had broken.
+- `x-oauth-scopes` empty on `GITHUB_TOKEN` means it is an integration token: it can write to
+  repositories it is installed on but cannot create new ones (`Resource not accessible by
+  integration`). Check scopes before assuming a push failure is a code problem.
 
 ## Process supervision
 
