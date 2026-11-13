@@ -1,0 +1,276 @@
+"""Unit tests for the deterministic core: store, orchestrator controls,
+calculator safety, planner validation, and the sync outbox.
+
+Run with:  python3 -m pytest tests/ -q     (or: python3 tests/test_unit.py)
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+os.environ.setdefault("OPERATOR_TOKEN", "unit-test-token")
+os.environ["DATA_DIR"] = tempfile.mkdtemp(prefix="op_test_")
+
+from app.config import Settings              # noqa: E402
+from app.db import Database                  # noqa: E402
+from app.gateway import ModelGateway         # noqa: E402
+from app.orchestrator import Orchestrator    # noqa: E402
+from app.planner import _validate_plan, build_plan, business_investigation_plan  # noqa: E402
+from app.store import Store                  # noqa: E402
+from app.tools import Registry               # noqa: E402
+from app.tools.analysis import ToolCalc, ToolSupplierCost  # noqa: E402
+from app.tools.base import ToolContext       # noqa: E402
+from app.tools.development import ToolWriteFile  # noqa: E402
+
+
+def _fresh():
+    s = Settings.load()
+    s.data_dir = __import__("pathlib").Path(tempfile.mkdtemp(prefix="op_test_"))
+    db = Database(s.db_path)
+    return s, Store(db), Registry(), ModelGateway(s)
+
+
+def test_calc_is_deterministic_and_safe():
+    tool = ToolCalc()
+    ctx = ToolContext("p", "t", "s", ".", None)
+    r = asyncio.run(tool.execute(
+        {"expressions": {"gross": "(45 - 18)", "margin_pct": "(45-18)/45*100"}}, ctx))
+    assert r.ok, r.error
+    assert r.output["results"]["gross"] == 27.0
+    assert abs(r.output["results"]["margin_pct"] - 60.0) < 1e-9
+    # injection attempt must be rejected, not executed
+    bad = asyncio.run(tool.execute({"expressions": {"x": "__import__('os').system('id')"}}, ctx))
+    assert bad.output["results"]["x"].get("error")
+
+
+def test_supplier_cost_landed_and_margin():
+    tool = ToolSupplierCost()
+    ctx = ToolContext("p", "t", "s", ".", None)
+    r = asyncio.run(tool.execute(
+        {"unit_cost": 18, "quantity": 100, "shipping_total": 220,
+         "duty_rate": 0.12, "defect_rate": 0.03, "sell_price": 45}, ctx))
+    assert r.ok
+    # 18 + 2.2 + 2.16 = 22.36 ; /0.97 = 23.0515...
+    assert abs(r.output["defect_adjusted_unit_cost"] - 23.0515) < 0.001
+    assert r.output["gross_margin_pct"] > 0
+
+
+def test_planner_validation_rejects_unknown_tools_and_accepts_valid():
+    reg = Registry()
+    perms = {t.name: True for t in reg.all()}
+    bad = {"steps": [{"tool": "rm_rf", "args": {}}]}
+    assert _validate_plan(bad, reg, perms, 40) is None
+    good = {"steps": [
+        {"tool": "calc", "args": {"expressions": {"x": "1+1"}}, "depends_on": []},
+        {"tool": "write_file", "args": {"path": "a.md", "content": "hi"}, "depends_on": [0]},
+    ]}
+    plan = _validate_plan(good, reg, perms, 40)
+    assert plan and len(plan) == 2
+
+
+def test_planner_validation_drops_disabled_tools():
+    reg = Registry()
+    # A model plan asking only for a disabled tool is rejected outright, so the
+    # caller falls back to the deterministic template.
+    perms = {t.name: (t.name == "write_file") for t in reg.all()}
+    assert _validate_plan({"steps": [{"tool": "calc", "args": {"expressions": {"x": "1"}}}]},
+                          reg, perms, 40) is None
+
+    # The deterministic template, filtered by the same permissions, keeps the
+    # permitted report step and drops everything else.
+    plan = build_plan("do a thing", "general", reg, perms, 40)[0]
+    assert plan and all(s["tool"] == "write_file" for s in plan)
+
+    # With every tool disabled there is no usable plan at all.
+    none_perms = {t.name: False for t in reg.all()}
+    assert _validate_plan({"steps": [{"tool": "calc", "args": {"expressions": {"x": "1"}}}]},
+                          reg, none_perms, 40) is None
+    assert build_plan("do a thing", "general", reg, none_perms, 40)[0] == []
+
+
+def test_business_plan_has_human_actions_and_report():
+    plan = business_investigation_plan("Investigate whether starting a small clothing business is worth it",
+                                       "small clothing")
+    tools = [s["tool"] for s in plan]
+    assert "request_human_action" in tools
+    assert tools[-1] == "write_file"
+    assert any(s["tool"] == "business_model" for s in plan)
+
+
+def test_write_file_blocks_path_traversal():
+    tool = ToolWriteFile()
+    ctx = ToolContext("proj", "t", "s", tempfile.mkdtemp(), None)
+    r = asyncio.run(tool.execute({"path": "../../etc/passwd", "content": "x"}, ctx))
+    assert not r.ok
+    assert "escape" in (r.error or "")
+
+
+def test_sync_outbox_cursor_and_ack():
+    _, store, _, _ = _fresh()
+    p = store.create_project("P", "obj")
+    t = store.create_task(p["id"], "do something")
+    items, cursor = store.pull_since(0)
+    assert items and cursor > 0
+    ids = [i["sync_id"] for i in items]
+    n = store.acknowledge(ids)
+    assert n == len(ids)
+    items2, cursor2 = store.pull_since(cursor)
+    assert items2 == []
+    # acking again is a no-op (idempotent)
+    assert store.acknowledge(ids) == 0
+
+
+def test_sync_ack_is_idempotent_and_retention_prunes():
+    _, store, _, _ = _fresh()
+    p = store.create_project("P", "")
+    items, _ = store.pull_since(0)
+    store.acknowledge([i["sync_id"] for i in items])
+    assert store.prune_acknowledged(0) == len(items)
+
+
+def test_orchestrator_pause_resume_cancel_and_retry():
+    s, store, reg, gw = _fresh()
+    orch = Orchestrator(s, store, reg, gw)
+    p = store.create_project("P", "")
+    t = orch.submit(p["id"], "cmd")
+    orch.pause_task(t["id"])
+    assert store.get_task(t["id"])["state"] == "paused"
+    orch.resume_task(t["id"])
+    assert store.get_task(t["id"])["state"] == "running"
+    orch.cancel_task(t["id"])
+    assert store.get_task(t["id"])["state"] == "cancelled"
+    res = orch.retry_task(t["id"])
+    assert res["ok"]
+
+
+def test_done_steps_are_not_reexecuted_after_restart():
+    """Simulates a worker restart: a completed step must never run again."""
+    s, store, reg, gw = _fresh()
+    orch = Orchestrator(s, store, reg, gw)
+    p = store.create_project("P", "")
+    t = orch.submit(p["id"], "cmd")
+    steps = store.create_steps(t["id"], [
+        {"title": "a", "tool": "calc", "args": {"expressions": {"x": "1+1"}}, "depends_on": []},
+        {"title": "b", "tool": "write_file", "args": {"path": "a.md", "content": "x"},
+         "depends_on": [0]},
+    ])
+    store.update_step(steps[0]["id"], status="done", output_json=json.dumps({"ok": True}))
+    nxt = store.next_eligible_step(t["id"])
+    assert nxt["title"] == "b", "completed step must be skipped"
+
+
+def test_optional_dependency_failure_does_not_block_report():
+    """A failed optional research step must not prevent the report step running."""
+    _, store, _, _ = _fresh()
+    p = store.create_project("P", "")
+    t = store.create_task(p["id"], "cmd")
+    steps = store.create_steps(t["id"], [
+        {"title": "search", "tool": "search_web", "args": {"query": "x"}, "optional": True},
+        {"title": "report", "tool": "write_file", "args": {"path": "r.md", "content": "x"},
+         "depends_on": [0]},
+    ])
+    store.update_step(steps[0]["id"], status="failed", error="rate limited")
+    nxt = store.next_eligible_step(t["id"])
+    assert nxt is not None and nxt["title"] == "report", "optional failure must not block"
+    # a required failure DOES block
+    steps2 = store.create_steps(t["id"], [
+        {"title": "must", "tool": "search_web", "args": {"query": "y"}},
+        {"title": "after", "tool": "write_file", "args": {"path": "r2.md", "content": "x"},
+         "depends_on": [0]},
+    ])
+    store.update_step(steps2[0]["id"], status="failed", error="boom")
+    store.update_step(steps2[1]["id"], status="pending")
+    nxt2 = store.next_eligible_step(t["id"])
+    assert nxt2 is None or nxt2["title"] != "after", "required failure must block dependents"
+
+
+def test_task_not_failed_by_optional_step_only():
+    _, store, _, _ = _fresh()
+    p = store.create_project("P", "")
+    t = store.create_task(p["id"], "cmd")
+    steps = store.create_steps(t["id"], [
+        {"title": "search", "tool": "search_web", "args": {}, "optional": True},
+        {"title": "report", "tool": "write_file", "args": {}, "depends_on": [0]},
+    ])
+    store.update_step(steps[0]["id"], status="failed", error="x")
+    store.update_step(steps[1]["id"], status="done", output_json="{}")
+    assert store.any_step_failed(t["id"]) is True
+    assert store.required_step_failed(t["id"]) is False
+
+
+def test_human_action_queue_roundtrip():
+    _, store, _, _ = _fresh()
+    p = store.create_project("P", "")
+    a = store.add_human_action(p["id"], None, title="Confirm quote",
+                               next_step="Email supplier", why="Need real prices")
+    assert a["status"] == "open"
+    upd = store.update_human_action(a["id"], status="done", notes="done 12 Nov")
+    assert upd["status"] == "done" and upd["notes"] == "done 12 Nov"
+    items, _ = store.pull_since(0)
+    kinds = {i["kind"] for i in items}
+    assert "human_action" in kinds
+
+
+def test_approval_gate_blocks_effectful_tool():
+    """An effectful tool must never run without approval."""
+    s, store, reg, gw = _fresh()
+
+    class EffectTool(reg.get("write_file").__class__):
+        name = "effect_tool"
+        description = "pretend irreversible"
+        effects = True
+        input_schema = {"type": "object", "properties": {}, "required": []}
+
+        async def run(self, args, ctx):
+            from app.tools.base import ToolResult
+            return ToolResult(ok=True, output="SHOULD NOT RUN")
+
+    reg._tools["effect_tool"] = EffectTool()
+    orch = Orchestrator(s, store, reg, gw)
+    p = store.create_project("P", "")
+    t = orch.submit(p["id"], "cmd")
+    store.create_steps(t["id"], [{"title": "danger", "tool": "effect_tool", "args": {},
+                                  "depends_on": []}])
+    store.set_task_state(t["id"], "running")
+    asyncio.run(orch.run_task(t["id"]))
+    task = store.get_task(t["id"])
+    assert task["state"] == "waiting_approval"
+    step = store.list_steps(t["id"])[0]
+    assert step["status"] == "failed" and "approval" in (step["error"] or "")
+    # approving lets it proceed
+    assert orch.approve(t["id"])["ok"]
+    assert store.get_task(t["id"])["state"] == "running"
+
+
+def test_export_shape():
+    _, store, _, _ = _fresh()
+    p = store.create_project("P", "objective")
+    data = {
+        "export_version": 1, "projects": store.list_projects(),
+        "tasks": store.list_tasks(), "events": store.list_events(),
+        "human_actions": store.list_human_actions(), "settings": store.db.all_settings(),
+    }
+    assert data["projects"][0]["id"] == p["id"]
+    json.dumps(data)  # must be serialisable
+
+
+def _run_all():
+    fns = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
+    failed = 0
+    for fn in fns:
+        try:
+            fn()
+            print(f"PASS {fn.__name__}")
+        except Exception as exc:  # noqa: BLE001
+            failed += 1
+            print(f"FAIL {fn.__name__}: {type(exc).__name__}: {exc}")
+    print(f"\n{len(fns) - failed}/{len(fns)} unit tests passed")
+    return failed
+
+
+if __name__ == "__main__":
+    sys.exit(1 if _run_all() else 0)

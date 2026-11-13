@@ -1,0 +1,282 @@
+"""Planning.
+
+A plan is an ordered DAG of steps. Two planners exist:
+
+  * `business_investigation_plan` - a deterministic template covering the full
+    business assessment. It always works, needs no model, and guarantees the
+    end-to-end workflow runs even when no model provider is reachable.
+  * `model_plan` - asks the configured model for a JSON plan using only the
+    tools that are enabled. The result is validated hard; anything invalid is
+    rejected and we fall back to a safe deterministic plan.
+
+Model output is never executed directly: it is only used to choose from the
+tool registry with validated arguments.
+"""
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from .gateway import ModelError, ModelGateway
+from .tools import Registry
+
+SYSTEM_PLANNER = """You are the planner inside a business-operations agent.
+You produce a short, concrete plan of tool calls that gathers REAL evidence.
+
+Available tools:
+{tools}
+
+Rules:
+- Reply with ONLY a JSON object: {{"steps": [...]}}.
+- Each step: {{"title": str, "tool": str, "args": object, "optional": True, "depends_on": [int, ...],
+  "criteria": str}}. `depends_on` refers to earlier step indexes.
+- Maximum {max_steps} steps. Prefer 6-12. Keep the plan small and finishable.
+- Use ONLY the tools listed above and only their documented arguments.
+- Never invent data. Research steps must use search/fetch tools to obtain real sources.
+- Use `calc`/`business_model` for all arithmetic; never state numbers you did not compute.
+- Do not include steps that spend money, publish, send messages, or sign anything.
+- The final step should write a report with `write_file`.
+"""
+
+
+def _tool_catalogue(registry: Registry, permissions: dict[str, bool]) -> str:
+    lines = []
+    for t in registry.all():
+        if not permissions.get(t.name, t.default_enabled):
+            continue
+        args = ", ".join((t.input_schema or {}).get("properties", {}).keys())
+        lines.append(f"- {t.name}: {t.description} | args: {args} | effects: {t.effects}")
+    return "\n".join(lines) or "- (no tools enabled)"
+
+
+def business_investigation_plan(command: str, subject: str) -> list[dict[str, Any]]:
+    """Deterministic, evidence-first plan for assessing a business idea."""
+    return [
+        {"title": f"Search the web for demand and customer evidence on {subject}",
+         "tool": "search_web",
+         "args": {"query": f"{subject} market demand customer demand statistics", "max_results": 8},
+         "depends_on": [], "criteria": "At least 3 distinct results with URLs."},
+        {"title": f"Search for competitors in {subject}",
+         "tool": "search_web",
+         "args": {"query": f"{subject} competitors brands market share", "max_results": 8},
+         "optional": True, "depends_on": [], "criteria": "At least 3 competitor references with URLs."},
+        {"title": f"Search for suppliers and minimum order quantities for {subject}",
+         "tool": "search_web",
+         "args": {"query": f"{subject} supplier minimum order quantity MOQ wholesale price",
+                  "max_results": 8},
+         "optional": True, "depends_on": [], "criteria": "At least 3 supplier references with URLs."},
+        {"title": "Retrieve encyclopedia context for the industry",
+         "tool": "wikipedia",
+         "args": {"query": subject, "limit": 5},
+         "optional": True, "depends_on": [], "criteria": "Summary or search hits returned."},
+        {"title": "Retrieve scholarly and industry research",
+         "tool": "scholarly_search",
+         "args": {"query": f"{subject} market entry success failure factors", "limit": 6},
+         "optional": True, "depends_on": [], "criteria": "At least 3 works with titles."},
+        {"title": "Fetch the most relevant source page in full",
+         "tool": "fetch_page",
+         "args": {"url": "https://en.wikipedia.org/wiki/Clothing_industry", "max_chars": 4000},
+         "optional": True, "depends_on": [3], "criteria": "Readable text returned."},
+        {"title": "Compute unit economics and break-even with stated assumptions",
+         "tool": "business_model",
+         "args": {"sell_price": 45.0, "unit_cost": 18.0, "variable_cost_per_unit": 6.0,
+                  "fixed_costs_monthly": 600.0, "monthly_units_expected": 60,
+                  "initial_inventory_units": 100, "one_off_costs": 300.0},
+         "depends_on": [], "criteria": "Gross margin, contribution and break-even computed."},
+        {"title": "Compute landed cost per unit for a supplier quote",
+         "tool": "supplier_cost",
+         "args": {"unit_cost": 18.0, "quantity": 100, "shipping_total": 220.0,
+                  "duty_rate": 0.12, "defect_rate": 0.03, "sell_price": 45.0},
+         "optional": True, "depends_on": [], "criteria": "Landed unit cost and gross margin computed."},
+        {"title": "Build a comparison table of positioning options",
+         "tool": "table",
+         "args": {
+             "columns": ["option", "price", "unit_cost"],
+             "rows": [
+                 {"option": "budget direct", "price": 25, "unit_cost": 11},
+                 {"option": "mid market", "price": 45, "unit_cost": 18},
+                 {"option": "premium", "price": 85, "unit_cost": 34}],
+             "derived": {"gross_profit": "price - unit_cost",
+                         "gross_margin_pct": "(price - unit_cost) / price * 100"}},
+         "optional": True, "depends_on": [], "criteria": "Table with computed margins."},
+        {"title": "Draft a supplier enquiry for human review",
+         "tool": "draft_communication",
+         "args": {"recipient_type": "supplier",
+                  "purpose": "Confirm pricing, minimum order quantity and lead times",
+                  "details": "We are evaluating a small first production run and need unit "
+                             "prices at 50, 100 and 250 units, plus shipping to our market.",
+                  "tone": "professional and concise"},
+         "optional": True, "depends_on": [], "criteria": "A draft is produced and clearly marked unsent."},
+        {"title": "Add the supplier confirmation to your action queue",
+         "tool": "request_human_action",
+         "args": {
+             "title": "Confirm supplier pricing and minimum order quantity",
+             "description": "Contact at least two candidate suppliers found in the research and "
+                            "confirm real unit prices, minimum order quantity, lead time and "
+                            "shipping cost to your market.",
+             "why": "The cost model uses assumed figures. Real quotes are required before any "
+                    "spending decision, and the agent cannot obtain binding quotes without you.",
+             "evidence": "See the 'Suppliers and minimum order quantities' search results and the "
+                         "supplier_cost calculation in this project.",
+             "next_step": "Review the supplier sources, send the prepared draft, and record the "
+                          "confirmed prices back into this project.",
+             "est_cost": "No cost to enquire; any sample order is a separate spend you must approve.",
+             "risk": "Low. This step only gathers information.",
+         },
+         "depends_on": [2, 7], "criteria": "An open human-action item exists."},
+        {"title": "Add the demand-validation decision to your action queue",
+         "tool": "request_human_action",
+         "args": {
+             "title": "Approve the smallest demand-validation experiment",
+             "description": "Decide whether to run a low-cost demand test (for example a small "
+                            "pre-order page or a paid test with a strict budget) before buying "
+                            "any inventory.",
+             "why": "Every demand figure in this report is an assumption, not evidence. A small "
+                    "test is the cheapest way to replace assumption with data.",
+             "evidence": "See the demand search results and the risk flags in the business model "
+                         "calculation.",
+             "next_step": "Review the report's 'What would change this conclusion' section, choose "
+                          "a budget, and approve or decline the test.",
+             "est_cost": "Depends on the test you choose. Nothing is spent without your approval.",
+             "risk": "Medium if a large budget is used. Keep the first test small.",
+         },
+         "depends_on": [6], "criteria": "An open human-action item exists."},
+        {"title": "Write the sourced investigation report",
+         "tool": "write_file",
+         "args": {"path": "report.md", "content": "{{REPORT}}", "mode": "overwrite"},
+         "depends_on": [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11],
+         "criteria": "report.md written to the workspace."},
+    ]
+
+
+def general_fallback_plan(command: str) -> list[dict[str, Any]]:
+    """Used when no model is available: gather evidence, then report."""
+    return [
+        {"title": "Search the web for background evidence",
+         "tool": "search_web", "args": {"query": command[:300], "max_results": 8},
+         "optional": True, "depends_on": [], "criteria": "At least one result with a URL."},
+        {"title": "Look up encyclopedic context",
+         "tool": "wikipedia", "args": {"query": command[:120], "limit": 5},
+         "optional": True, "depends_on": [], "criteria": "Summary or hits returned."},
+        {"title": "Retrieve scholarly references",
+         "tool": "scholarly_search", "args": {"query": command[:200], "limit": 5},
+         "optional": True, "depends_on": [], "criteria": "Works returned."},
+        {"title": "Add a review step to your action queue",
+         "tool": "request_human_action",
+         "args": {
+             "title": "Review the findings and decide the next step",
+             "description": "Read the generated report and confirm which findings to rely on.",
+             "why": "The report is assembled from public sources and may contain gaps or "
+                    "contradictions that only you can resolve.",
+             "next_step": "Open the project workspace, read report.md, and record your decision.",
+             "est_cost": "None.", "risk": "Low.",
+         },
+         "depends_on": [0, 1, 2], "criteria": "An open human-action item exists."},
+        {"title": "Write the findings report",
+         "tool": "write_file", "args": {"path": "report.md", "content": "{{REPORT}}",
+                                        "mode": "overwrite"},
+         "depends_on": [0, 1, 2], "criteria": "report.md written."},
+    ]
+
+
+def _validate_plan(raw: dict[str, Any], registry: Registry,
+                   permissions: dict[str, bool], max_steps: int) -> list[dict[str, Any]] | None:
+    steps = raw.get("steps")
+    if not isinstance(steps, list) or not steps:
+        return None
+    cleaned: list[dict[str, Any]] = []
+    for i, s in enumerate(steps[:max_steps]):
+        if not isinstance(s, dict):
+            return None
+        tool_name = str(s.get("tool", ""))
+        tool = registry.get(tool_name)
+        if tool is None or not permissions.get(tool_name, tool.default_enabled):
+            continue  # silently drop unavailable tools rather than failing the plan
+        args = s.get("args") if isinstance(s.get("args"), dict) else {}
+        ok, _ = tool.validate_args(args)
+        if not ok:
+            continue
+        deps = [d for d in (s.get("depends_on") or [])
+                if isinstance(d, int) and 0 <= d < i]
+        cleaned.append({
+            "title": str(s.get("title", f"Step {i + 1}"))[:200],
+            "tool": tool_name, "args": args, "depends_on": deps,
+            "criteria": str(s.get("criteria", ""))[:300],
+        })
+    # If the model produced steps but none survived validation, reject the whole
+    # plan so the caller falls back to the deterministic template (which filters
+    # tools again and always yields at least a report step when permitted).
+    if not cleaned:
+        return None
+    # Otherwise guarantee a final report step when write_file is permitted.
+    wf = registry.get("write_file")
+    wf_allowed = bool(wf) and permissions.get("write_file", wf.default_enabled)
+    if wf_allowed and not any(c["tool"] == "write_file" for c in cleaned):
+        cleaned.append({
+            "title": "Write the findings report", "tool": "write_file",
+            "args": {"path": "report.md", "content": "{{REPORT}}", "mode": "overwrite"},
+            "depends_on": list(range(len(cleaned))),
+            "criteria": "report.md written."})
+    return cleaned
+
+
+async def model_plan(command: str, kind: str, registry: Registry, permissions: dict[str, bool],
+                     gateway: ModelGateway, max_steps: int) -> tuple[list[dict[str, Any]], str]:
+    """Return (plan, source). Never raises."""
+    catalogue = _tool_catalogue(registry, permissions)
+    if catalogue.strip() == "- (no tools enabled)":
+        return general_fallback_plan(command), "fallback_no_tools"
+    prompt = SYSTEM_PLANNER.format(tools=catalogue, max_steps=max_steps)
+    try:
+        raw, comp = await gateway.complete_json([
+            {"role": "system", "content": prompt},
+            {"role": "user", "content": f"Task kind: {kind}\nGoal: {command}"},
+        ], max_tokens=2500, temperature=0.2, retries=2)
+    except ModelError:
+        return general_fallback_plan(command), "fallback_no_model"
+    cleaned = _validate_plan(raw, registry, permissions, max_steps)
+    if cleaned is None:
+        return general_fallback_plan(command), "fallback_invalid_plan"
+    return cleaned, "model"
+
+
+def build_plan(command: str, kind: str, registry: Registry, permissions: dict[str, bool],
+               max_steps: int) -> tuple[list[dict[str, Any]], str]:
+    """Synchronous deterministic plan used when we must not call a model.
+
+    The template is filtered by the same permission rules as a model plan so a
+    disabled tool can never be executed.
+    """
+    if kind == "business_investigation":
+        subject = _subject(command)
+        raw = business_investigation_plan(command, subject)
+        source = "template"
+    else:
+        raw = general_fallback_plan(command)
+        source = "fallback_no_model"
+    filtered = [s for s in raw
+                if registry.get(s["tool"]) is not None
+                and permissions.get(s["tool"], registry.get(s["tool"]).default_enabled)]
+    # Re-map dependencies onto the filtered list, keeping the graph consistent.
+    kept = {i: n for n, s in enumerate(filtered) for i, orig in enumerate(raw)
+            if orig is s}
+    for n, s in enumerate(filtered):
+        s = dict(s)
+        s["depends_on"] = [kept[d] for d in (s.get("depends_on") or []) if d in kept]
+        filtered[n] = s
+    return filtered[:max_steps], source
+
+
+def _subject(command: str) -> str:
+    """Extract a short subject from the command for use in search queries."""
+    import re
+    text = command.strip()
+    patterns = [
+        r"whether\s+(?:starting|opening|launching)\s+(?:a|an|the)?\s*(.+?)\s+(?:business\s+)?is\s+worth",
+        r"(?:investigate|research|analyse|analyze|evaluate)\s+(?:whether\s+)?(?:starting\s+)?(?:a|an|the)?\s*(.+?)(?:\s+business)?\s*(?:is\s+worth|$)",
+    ]
+    for p in patterns:
+        m = re.search(p, text, re.I)
+        if m:
+            return m.group(1).strip(" .?")[:80] or "the business idea"
+    return text[:80] or "the business idea"

@@ -1,0 +1,829 @@
+/* AI Business Operator - mobile-first PWA front end.
+ *
+ * Screens: Command centre, Project workspace, Activity ledger, Human-action
+ * queue, Settings, Task controls. All records are written to IndexedDB as they
+ * arrive and are readable offline.
+ */
+const DB = window.OperatorDB;
+const API = window.OperatorAPI;
+
+const state = {
+  authed: false,
+  online: navigator.onLine,
+  projects: [],
+  activeProjectId: null,
+  cursor: 0,
+  syncTimer: null,
+  view: "command",
+};
+
+/* ---------------- helpers ---------------- */
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+function esc(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function fmtTime(ts) {
+  if (!ts) return "";
+  const d = new Date(ts * 1000);
+  return d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+function fmtBytes(n) {
+  if (!n) return "0 B";
+  const u = ["B", "KB", "MB", "GB"];
+  let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return `${n.toFixed(i ? 1 : 0)} ${u[i]}`;
+}
+function toast(msg, kind = "info", ms = 3200) {
+  const el = $("#toast");
+  el.textContent = msg;
+  el.className = `toast show ${kind}`;
+  clearTimeout(el._t);
+  el._t = setTimeout(() => { el.className = "toast"; }, ms);
+}
+function badge(text, cls = "") { return `<span class="badge ${cls}">${esc(text)}</span>`; }
+
+/* ---------------- boot ---------------- */
+document.addEventListener("DOMContentLoaded", async () => {
+  await DB.openDb();
+  bindGlobal();
+  updateOnlineStatus();
+  window.addEventListener("online", onOnline);
+  window.addEventListener("offline", onOnline);
+
+  try {
+    const s = await API.session();
+    if (s.authenticated) {
+      await enterApp();
+    } else {
+      showLogin(s.configured);
+    }
+  } catch (e) {
+    // Backend unreachable: allow offline reading of local records.
+    showOfflineMode(e);
+  }
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/service-worker.js").catch(() => {});
+  }
+});
+
+function bindGlobal() {
+  $("#login-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const token = $("#token-input").value.trim();
+    if (!token) return;
+    try {
+      await API.login(token);
+      $("#token-input").value = "";
+      await enterApp();
+    } catch (err) {
+      $("#login-error").textContent = err.message || "Login failed";
+    }
+  });
+  $$(".nav-btn").forEach((btn) => btn.addEventListener("click", () => switchView(btn.dataset.view)));
+  $("#logout-btn").addEventListener("click", async () => {
+    try { await API.logout(); } catch {}
+    location.reload();
+  });
+  $("#sync-now").addEventListener("click", () => syncNow(true));
+  $("#global-pause").addEventListener("click", toggleGlobalPause);
+}
+
+function updateOnlineStatus() {
+  const el = $("#net-status");
+  if (!el) return;
+  state.online = navigator.onLine;
+  el.className = `net ${state.online ? "online" : "offline"}`;
+  el.textContent = state.online ? "Online" : "Offline";
+  $("#offline-banner").style.display = state.online ? "none" : "block";
+}
+
+function onOnline() {
+  updateOnlineStatus();
+  if (state.online && state.authed) {
+    toast("Back online - syncing", "ok");
+    syncNow(true);
+    flushOutbox();
+  }
+}
+
+function showLogin(configured) {
+  $("#login-screen").style.display = "flex";
+  $("#app").style.display = "none";
+  if (!configured) {
+    $("#login-error").textContent =
+      "The server has no OPERATOR_TOKEN set. Set it in the environment and restart.";
+  }
+}
+
+function showOfflineMode(err) {
+  $("#login-screen").style.display = "none";
+  $("#app").style.display = "flex";
+  state.authed = false;
+  $("#offline-banner").style.display = "block";
+  $("#offline-banner").textContent =
+    "Offline: showing saved records only. The backend is unreachable, so tasks cannot run.";
+  renderAll();
+  toast("Backend unreachable - offline read-only mode", "warn", 5000);
+}
+
+async function enterApp() {
+  state.authed = true;
+  $("#login-screen").style.display = "none";
+  $("#app").style.display = "flex";
+  await syncNow(false);
+  await refreshHealth();
+  await loadProjects();
+  await renderAll();
+  if (state.syncTimer) clearInterval(state.syncTimer);
+  state.syncTimer = setInterval(() => { if (state.online) syncNow(false); }, 8000);
+  flushOutbox();
+}
+
+/* ---------------- sync ---------------- */
+async function syncNow(showToast) {
+  if (!state.online || !state.authed) return;
+  try {
+    const cursor = await DB.getMeta("cursor", 0);
+    let total = 0, guard = 0;
+    let c = cursor;
+    while (guard++ < 20) {
+      const res = await API.syncPull(c, 500);
+      if (!res.items || !res.items.length) break;
+      total += await applySyncItems(res.items);
+      c = res.cursor;
+      await DB.setMeta("cursor", c);
+      await API.syncAck(res.items.map((i) => i.sync_id));
+      if (res.items.length < 500) break;
+    }
+    await DB.setMeta("last_sync", Date.now());
+    if (total && showToast) toast(`Synced ${total} records`, "ok");
+    if (total) await renderAll();
+    await updateStorageIndicator();
+  } catch (e) {
+    if (showToast) toast("Sync failed: " + e.message, "err");
+  }
+}
+
+async function applySyncItems(items) {
+  let n = 0;
+  for (const item of items) {
+    const p = item.payload || {};
+    try {
+      switch (item.kind) {
+        case "event": await DB.put("events", normalizeEvent(p)); n++; break;
+        case "finding": await DB.put("findings", p); n++; break;
+        case "human_action": await DB.put("human_actions", p); n++; break;
+        default: break;
+      }
+    } catch (e) { /* keep syncing other records */ }
+  }
+  // After applying events, refresh the tasks/projects/steps they belong to.
+  const projectIds = new Set();
+  const taskIds = new Set();
+  for (const item of items) {
+    const p = item.payload || {};
+    if (p.project_id) projectIds.add(p.project_id);
+    if (p.task_id) taskIds.add(p.task_id);
+  }
+  if (projectIds.size) await refreshProjects([...projectIds]);
+  for (const tid of taskIds) {
+    try { await refreshTask(tid); } catch {}
+  }
+  return n;
+}
+
+function normalizeEvent(p) {
+  return { ...p, id: p.id, created_at: p.created_at };
+}
+
+async function refreshProjects(ids) {
+  for (const pid of ids) {
+    try {
+      const data = await API.project(pid);
+      await DB.put("projects", data.project);
+      await DB.putMany("findings", data.findings || []);
+      await DB.putMany("human_actions", data.human_actions || []);
+    } catch {}
+  }
+  await loadProjects();
+}
+
+async function refreshTask(tid) {
+  const data = await API.task(tid);
+  await DB.put("tasks", data.task);
+  await DB.putMany("steps", data.steps || []);
+  await DB.putMany("events", (data.events || []).map(normalizeEvent));
+  if (data.task && data.task.project_id) {
+    try {
+      const p = await API.project(data.task.project_id);
+      await DB.put("projects", p.project);
+      await DB.putMany("human_actions", p.human_actions || []);
+      await DB.putMany("findings", p.findings || []);
+    } catch {}
+  }
+}
+
+async function flushOutbox() {
+  if (!state.online || !state.authed) return;
+  const queued = await DB.listOutbox();
+  for (const item of queued) {
+    try {
+      const res = await API.submitCommand({
+        command: item.command, project_id: item.project_id || null,
+        project_name: item.project_name || null, kind: item.kind || "general",
+        priority: item.priority || 5, client_task_id: item.client_task_id,
+      });
+      await DB.put("tasks", res.task);
+      await DB.removeOutbox(item.id);
+      toast("Queued command submitted", "ok");
+    } catch (e) { break; }
+  }
+}
+
+/* ---------------- data loading ---------------- */
+async function loadProjects() {
+  try {
+    const { projects } = await API.projects();
+    state.projects = projects;
+    await DB.putMany("projects", projects);
+  } catch {
+    state.projects = await DB.all("projects");
+  }
+}
+
+async function refreshHealth() {
+  try {
+    const h = await API.health();
+    $("#health").textContent = `v${h.version} · worker ${h.worker.global_paused ? "paused" : "running"}`;
+    $("#global-pause").textContent = h.worker.global_paused ? "Resume worker" : "Pause worker";
+    $("#global-pause").dataset.paused = h.worker.global_paused ? "1" : "0";
+  } catch { $("#health").textContent = "offline"; }
+}
+
+async function updateStorageIndicator() {
+  const est = await DB.storageEstimate();
+  const el = $("#storage-indicator");
+  if (el) el.textContent = est.quota ? `${fmtBytes(est.usage)} / ${fmtBytes(est.quota)}` : "n/a";
+}
+
+async function toggleGlobalPause() {
+  const paused = $("#global-pause").dataset.paused === "1";
+  try {
+    if (paused) await API.workerResume(); else await API.workerPause();
+    await refreshHealth();
+    toast(paused ? "Worker resumed" : "Worker paused", "ok");
+  } catch (e) { toast("Failed: " + e.message, "err"); }
+}
+
+/* ---------------- views ---------------- */
+function switchView(view) {
+  state.view = view;
+  $$(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
+  $$(".view").forEach((v) => v.style.display = v.id === `view-${view}` ? "block" : "none");
+  renderAll();
+}
+
+async function renderAll() {
+  await renderCommandCenter();
+  await renderWorkspace();
+  await renderLedger();
+  await renderActions();
+  await renderSettings();
+  await updateStorageIndicator();
+}
+
+/* ---- Command centre ---- */
+async function renderCommandCenter() {
+  const projects = await DB.all("projects");
+  const sel = $("#project-select");
+  const current = sel.value;
+  sel.innerHTML = `<option value="">+ New project from this command</option>` +
+    projects.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join("");
+  if (current) sel.value = current;
+
+  const tasks = await DB.all("tasks");
+  tasks.sort((a, b) => b.created_at - a.created_at);
+  const recent = tasks.slice(0, 12);
+  $("#recent-tasks").innerHTML = recent.length ? recent.map(taskRow).join("") :
+    `<p class="muted">No tasks yet. Submit a command above.</p>`;
+  bindTaskButtons();
+}
+
+function taskRow(t) {
+  const stateCls = {
+    completed: "ok", failed: "err", cancelled: "muted", running: "run",
+    planning: "run", queued: "wait", waiting_approval: "warn",
+    waiting_external: "warn", paused: "warn",
+  }[t.state] || "";
+  return `
+    <div class="card task" data-task="${esc(t.id)}">
+      <div class="row">
+        <div class="grow">
+          <div class="cmd">${esc((t.command || "").slice(0, 140))}</div>
+          <div class="muted small">${fmtTime(t.created_at)} · ${esc(t.kind || "general")}</div>
+        </div>
+        ${badge(t.state, stateCls)}
+      </div>
+      ${t.result_summary ? `<div class="small muted">${esc(t.result_summary)}</div>` : ""}
+      ${t.error ? `<div class="small err-text">${esc(t.error)}</div>` : ""}
+      <div class="row gap wrap">
+        <button class="btn tiny" data-open="${esc(t.id)}">Open</button>
+        <button class="btn tiny" data-pause="${esc(t.id)}">Pause</button>
+        <button class="btn tiny" data-resume="${esc(t.id)}">Resume</button>
+        <button class="btn tiny danger" data-cancel="${esc(t.id)}">Cancel</button>
+        <button class="btn tiny" data-retry="${esc(t.id)}">Retry</button>
+        ${t.state === "waiting_approval" ? `<button class="btn tiny primary" data-approve="${esc(t.id)}">Approve</button>
+        <button class="btn tiny danger" data-reject="${esc(t.id)}">Reject</button>` : ""}
+      </div>
+    </div>`;
+}
+
+function bindTaskButtons() {
+  $$("[data-open]").forEach((b) => b.onclick = () => openTask(b.dataset.open));
+  $$("[data-pause]").forEach((b) => b.onclick = () => taskAction(b.dataset.pause, "pause"));
+  $$("[data-resume]").forEach((b) => b.onclick = () => taskAction(b.dataset.resume, "resume"));
+  $$("[data-cancel]").forEach((b) => b.onclick = () => taskAction(b.dataset.cancel, "cancel"));
+  $$("[data-retry]").forEach((b) => b.onclick = () => taskAction(b.dataset.retry, "retry"));
+  $$("[data-approve]").forEach((b) => b.onclick = () => taskAction(b.dataset.approve, "approve"));
+  $$("[data-reject]").forEach((b) => b.onclick = () => taskAction(b.dataset.reject, "reject"));
+  $$("[data-project]").forEach((b) => b.onclick = () => { state.activeProjectId = b.dataset.project; switchView("workspace"); });
+}
+
+async function taskAction(tid, action) {
+  if (!state.online || !state.authed) { toast("Offline: cannot control tasks", "warn"); return; }
+  try {
+    if (action === "pause") await API.pause(tid);
+    else if (action === "resume") await API.resume(tid);
+    else if (action === "cancel") await API.cancel(tid, "cancelled from phone");
+    else if (action === "retry") await API.retry(tid);
+    else if (action === "approve") await API.approve(tid, "approved from phone");
+    else if (action === "reject") await API.reject(tid, "rejected from phone");
+    await refreshTask(tid);
+    await syncNow(false);
+    await renderAll();
+    toast(`Task ${action}d`, "ok");
+  } catch (e) { toast(`${action} failed: ${e.message}`, "err"); }
+}
+
+async function openTask(tid) {
+  const t = await DB.get("tasks", tid);
+  if (t && t.project_id) state.activeProjectId = t.project_id;
+  switchView("workspace");
+  setTimeout(() => {
+    const el = $(`[data-task-detail="${tid}"]`);
+    if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
+  }, 120);
+}
+
+/* ---- Project workspace ---- */
+async function renderWorkspace() {
+  const projects = await DB.all("projects");
+  projects.sort((a, b) => b.updated_at - a.updated_at);
+  const picker = $("#ws-project-select");
+  picker.innerHTML = projects.map((p) =>
+    `<option value="${esc(p.id)}" ${p.id === state.activeProjectId ? "selected" : ""}>${esc(p.name)}</option>`).join("");
+  if (!state.activeProjectId && projects.length) state.activeProjectId = projects[0].id;
+  picker.onchange = () => { state.activeProjectId = picker.value; renderWorkspace(); };
+
+  const root = $("#workspace-body");
+  if (!state.activeProjectId) {
+    root.innerHTML = `<p class="muted">No projects yet. Submit a command in the Command centre.</p>`;
+    return;
+  }
+  const pid = state.activeProjectId;
+  const project = await DB.get("projects", pid);
+  const tasks = (await DB.allByIndex("tasks", "project_id", pid)).sort((a, b) => b.created_at - a.created_at);
+  const findings = await DB.allByIndex("findings", "project_id", pid);
+  const actions = await DB.allByIndex("human_actions", "project_id", pid);
+
+  let html = `<div class="card">
+    <h2>${esc(project ? project.name : "Project")}</h2>
+    <p class="muted">${esc(project ? project.objective : "")}</p>
+    ${badge(project ? project.status : "", "")}
+  </div>`;
+
+  for (const t of tasks) {
+    const steps = (await DB.allByIndex("steps", "task_id", t.id)).sort((a, b) => a.idx - b.idx);
+    const done = steps.filter((s) => s.status === "done").length;
+    html += `<div class="card" data-task-detail="${esc(t.id)}">
+      <div class="row"><div class="grow"><strong>${esc((t.command || "").slice(0, 120))}</strong></div>
+      ${badge(t.state, t.state === "completed" ? "ok" : t.state === "failed" ? "err" : "")}</div>
+      <div class="small muted">${done}/${steps.length} steps · ${fmtTime(t.created_at)}</div>
+      <div class="plan">${steps.map(stepRow).join("")}</div>
+      <div class="row gap wrap">
+        <button class="btn tiny" data-reports="${esc(t.id)}">Reports &amp; files</button>
+        <button class="btn tiny" data-open="${esc(t.id)}">Ledger</button>
+      </div>
+    </div>`;
+  }
+
+  html += `<div class="card"><h3>Findings &amp; sources (${findings.length})</h3>`;
+  html += findings.length ? findings.slice(0, 40).map((f) => `
+    <div class="finding">
+      <div><a href="${esc(f.url)}" target="_blank" rel="noopener">${esc(f.title || f.url)}</a></div>
+      <div class="small muted">${esc(f.publisher || "")} ${f.published_at ? "· " + esc(f.published_at) : ""}
+        · retrieved ${esc(f.retrieved_at || "")} ${badge(f.confidence, "wait")} ${badge(f.kind, "")}</div>
+      ${f.claim ? `<div class="small">${esc(f.claim)}</div>` : ""}
+      ${f.limitations ? `<div class="small muted">Limitation: ${esc(f.limitations)}</div>` : ""}
+    </div>`).join("") : `<p class="muted small">None yet.</p>`;
+  html += `</div>`;
+
+  html += `<div class="card"><h3>Human actions for this project (${actions.length})</h3>` +
+    (actions.length ? actions.map(actionRow).join("") : `<p class="muted small">None.</p>`) + `</div>`;
+
+  root.innerHTML = html;
+  bindTaskButtons();
+  $$("[data-reports]").forEach((b) => b.onclick = () => showFiles(pid, b.dataset.reports));
+}
+
+function stepRow(s) {
+  const cls = { done: "ok", failed: "err", running: "run", retrying: "warn",
+                pending: "", skipped: "muted" }[s.status] || "";
+  return `<div class="step ${cls}">
+    <span class="dot ${cls}"></span>
+    <span class="grow">${esc(s.title)} <span class="muted small">[${esc(s.tool)}]</span></span>
+    ${badge(s.status, cls)}
+  </div>`;
+}
+
+async function showFiles(pid, tid) {
+  try {
+    const { files } = await API.files(pid);
+    const el = $("#file-modal");
+    el.innerHTML = `<div class="modal-inner">
+      <h3>Generated files</h3>
+      ${files.length ? files.map((f) => `<button class="btn tiny" data-file="${esc(f.path)}">${esc(f.path)} (${fmtBytes(f.bytes)})</button>`).join("<br>") : "<p class='muted'>None yet.</p>"}
+      <pre id="file-preview" class="preview"></pre>
+      <button class="btn" id="close-modal">Close</button>
+    </div>`;
+    el.style.display = "flex";
+    $("#close-modal").onclick = () => { el.style.display = "none"; };
+    $$("[data-file]", el).forEach((b) => b.onclick = async () => {
+      const text = await API.fileContent(pid, b.dataset.file);
+      $("#file-preview").textContent = text.slice(0, 20000);
+    });
+  } catch (e) { toast("Could not list files: " + e.message, "err"); }
+}
+
+/* ---- Activity ledger ---- */
+async function renderLedger() {
+  const events = await DB.all("events");
+  events.sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
+  const filter = $("#ledger-filter").value.trim().toLowerCase();
+  const level = $("#ledger-level").value;
+  let rows = events;
+  if (filter) rows = rows.filter((e) =>
+    JSON.stringify(e).toLowerCase().includes(filter));
+  if (level) rows = rows.filter((e) => e.level === level);
+  const shown = rows.slice(0, 300);
+  $("#ledger-body").innerHTML = shown.length ? shown.map(eventRow).join("") :
+    `<p class="muted">No matching events.</p>`;
+}
+
+function eventRow(e) {
+  const cls = { error: "err", warning: "warn" }[e.level] || "";
+  return `<div class="card event ${cls}">
+    <div class="row">
+      <div class="grow"><strong>${esc(e.kind)}</strong>
+        ${e.tool ? `<span class="chip">${esc(e.tool)}</span>` : ""}
+        ${e.provider ? `<span class="chip">${esc(e.provider)}</span>` : ""}
+        ${e.verification && e.verification !== "none" ? badge(e.verification, e.verification === "verified" ? "ok" : "wait") : ""}
+        ${e.approval && e.approval !== "n/a" ? badge("approval:" + e.approval, e.approval === "required" ? "warn" : "") : ""}
+      </div>
+      <span class="muted small">${fmtTime(e.created_at)}</span>
+    </div>
+    <div>${esc(e.summary || "")}</div>
+    ${e.error ? `<div class="small err-text">${esc(e.error)}</div>` : ""}
+    ${e.retry ? `<div class="small muted">retry #${esc(e.retry)}</div>` : ""}
+    ${e.files && e.files.length ? `<div class="small muted">files: ${e.files.map((f) => esc(f.path)).join(", ")}</div>` : ""}
+    ${e.usage ? `<div class="small muted">tokens: ${esc(JSON.stringify(e.usage))}</div>` : ""}
+    ${e.data ? `<details><summary class="small muted">details</summary><pre class="preview">${esc(JSON.stringify(e.data, null, 1)).slice(0, 3000)}</pre></details>` : ""}
+  </div>`;
+}
+
+/* ---- Human-action queue ---- */
+async function renderActions() {
+  const actions = await DB.all("human_actions");
+  actions.sort((a, b) => b.created_at - a.created_at);
+  const open = actions.filter((a) => a.status === "open" || a.status === "in_progress");
+  $("#actions-summary").textContent = `${open.length} open · ${actions.length} total`;
+  $("#actions-body").innerHTML = actions.length ? actions.map(actionRow).join("") :
+    `<p class="muted">No actions require your attention yet.</p>`;
+  $$("[data-action-status]").forEach((b) => b.onclick = () => updateAction(b.dataset.actionStatus, b.dataset.status));
+}
+
+function actionRow(a) {
+  const cls = { open: "warn", in_progress: "run", done: "ok", cancelled: "muted", blocked: "err" }[a.status] || "";
+  return `<div class="card action">
+    <div class="row"><div class="grow"><strong>${esc(a.title)}</strong></div>${badge(a.status, cls)}</div>
+    ${a.description ? `<div>${esc(a.description)}</div>` : ""}
+    ${a.why ? `<div class="small muted">Why: ${esc(a.why)}</div>` : ""}
+    ${a.evidence ? `<div class="small muted">Evidence: ${esc(a.evidence)}</div>` : ""}
+    ${a.link ? `<div class="small"><a href="${esc(a.link)}" target="_blank" rel="noopener">${esc(a.link)}</a></div>` : ""}
+    ${a.next_step ? `<div class="small"><strong>Next step:</strong> ${esc(a.next_step)}</div>` : ""}
+    ${a.est_cost ? `<div class="small muted">Est. cost: ${esc(a.est_cost)}</div>` : ""}
+    ${a.risk ? `<div class="small muted">Risk: ${esc(a.risk)}</div>` : ""}
+    ${a.draft ? `<details><summary class="small">Draft (not sent)</summary><pre class="preview">${esc(a.draft)}</pre></details>` : ""}
+    ${a.notes ? `<div class="small muted">Notes: ${esc(a.notes)}</div>` : ""}
+    <div class="row gap wrap">
+      <button class="btn tiny" data-action-status="${esc(a.id)}" data-status="in_progress">Start</button>
+      <button class="btn tiny primary" data-action-status="${esc(a.id)}" data-status="done">Mark done</button>
+      <button class="btn tiny" data-action-status="${esc(a.id)}" data-status="blocked">Blocked</button>
+      <button class="btn tiny danger" data-action-status="${esc(a.id)}" data-status="cancelled">Dismiss</button>
+      <button class="btn tiny" data-action-note="${esc(a.id)}">Add note</button>
+    </div>
+  </div>`;
+}
+
+async function updateAction(id, status) {
+  const patch = { status };
+  const note = prompt("Optional note / evidence to attach (cancel to skip):");
+  if (note) patch.notes = note;
+  // Update locally first so it works offline, then push to the server.
+  const local = await DB.get("human_actions", id);
+  if (local) await DB.put("human_actions", { ...local, ...patch, updated_at: Date.now() / 1000 });
+  if (state.online && state.authed) {
+    try { const updated = await API.updateHumanAction(id, patch); await DB.put("human_actions", updated); }
+    catch (e) { toast("Saved locally; server update failed: " + e.message, "warn"); }
+  } else {
+    await DB.put("outbox", { id: `ha_${id}_${Date.now()}`, command: `human_action_update:${id}`, kind: "general" });
+  }
+  await renderActions();
+  await renderWorkspace();
+}
+
+/* ---- Settings ---- */
+async function renderSettings() {
+  let s = null;
+  try { s = await API.settings(); } catch {}
+  const root = $("#settings-body");
+  const est = await DB.storageEstimate();
+  const localCounts = {};
+  for (const name of ["projects", "tasks", "events", "findings", "human_actions"]) {
+    localCounts[name] = await DB.count(name);
+  }
+  const lastSync = await DB.getMeta("last_sync", null);
+
+  root.innerHTML = `
+    <div class="card">
+      <h3>Model providers</h3>
+      ${s ? Object.entries(s.provider_status).map(([k, v]) =>
+        `<div class="row"><span class="grow">${esc(k)}</span>${badge(v ? "configured" : "not configured", v ? "ok" : "muted")}</div>`).join("")
+        : `<p class="muted">Server unreachable.</p>`}
+      ${s ? `<p class="small muted">Default: ${esc(s.default_provider)} · current models:
+        ${Object.entries(s.models).map(([k, v]) => `${esc(k)}=${esc(v)}`).join(", ")}</p>` : ""}
+      <details><summary>Add or update provider credentials (stored server-side only)</summary>
+        <div class="form-grid">
+          <input id="sec-groq" placeholder="Groq API key" autocomplete="off">
+          <input id="sec-gemini" placeholder="Gemini API key" autocomplete="off">
+          <input id="sec-openrouter" placeholder="OpenRouter API key" autocomplete="off">
+          <input id="sec-openai" placeholder="OpenAI API key" autocomplete="off">
+          <input id="sec-baseurl" placeholder="Custom OpenAI-compatible base URL">
+          <input id="sec-model" placeholder="Custom model name">
+          <input id="sec-openalex" placeholder="OpenAlex key (optional)">
+        </div>
+        <button class="btn primary" id="save-secrets">Save credentials</button>
+        <button class="btn" id="probe-model">Test model</button>
+        <pre id="probe-result" class="preview"></pre>
+      </details>
+    </div>
+
+    <div class="card">
+      <h3>Tool permissions</h3>
+      <div id="tool-list"><p class="muted small">Loading…</p></div>
+    </div>
+
+    <div class="card">
+      <h3>Worker &amp; usage</h3>
+      ${s ? `<div class="row"><span class="grow">Global pause</span>${badge(s.worker.global_paused ? "paused" : "running", s.worker.global_paused ? "warn" : "ok")}</div>
+      <div class="row"><span class="grow">Model calls</span><span>${s.usage.calls}</span></div>
+      <div class="row"><span class="grow">Tokens (in/out)</span><span>${s.usage.prompt_tokens}/${s.usage.completion_tokens}</span></div>
+      <div class="row"><span class="grow">Estimated cost</span><span>$${s.usage.est_cost_usd}</span></div>
+      <p class="small muted">Limits: max ${s.limits.max_steps} steps/task, ${s.limits.max_concurrent_tasks} concurrent,
+        tool timeout ${s.limits.tool_timeout}s,
+        approval for effectful tools: ${s.limits.require_approval_for_effects ? "required" : "off"}.</p>` : ""}
+    </div>
+
+    <div class="card">
+      <h3>Storage &amp; synchronisation</h3>
+      <div class="row"><span class="grow">Browser storage used</span><span>${fmtBytes(est.usage)} of ${fmtBytes(est.quota)} (${est.percent.toFixed(1)}%)</span></div>
+      <div class="row"><span class="grow">Last sync</span><span>${lastSync ? new Date(lastSync).toLocaleString() : "never"}</span></div>
+      <div class="row"><span class="grow">Local records</span><span>${Object.entries(localCounts).map(([k, v]) => `${k}:${v}`).join(" ")}</span></div>
+      <p class="small muted">Browser storage can be cleared by the system or by clearing site data.
+        Export a backup and keep it outside the browser. This is the only reliable copy.</p>
+    </div>
+
+    <div class="card">
+      <h3>Backup, export &amp; restore</h3>
+      <input id="backup-pass" type="password" placeholder="Optional passphrase to encrypt the backup">
+      <div class="row gap wrap">
+        <button class="btn primary" id="export-local">Export local backup</button>
+        <button class="btn" id="export-server">Export server copy</button>
+        <label class="btn" for="import-file">Import backup</label>
+        <input id="import-file" type="file" accept=".json,.txt" style="display:none">
+      </div>
+      <pre id="backup-result" class="preview"></pre>
+    </div>
+
+    <div class="card">
+      <h3>Privacy</h3>
+      <p class="small muted">Commands, plan steps and evidence excerpts are sent to the configured model
+        provider to produce plans and reports. Credentials stay on the server. Use "Minimise data sent to
+        providers" to send shorter evidence excerpts.</p>
+      <label class="row"><input type="checkbox" id="privacy-min" ${s && s.preferences.privacy_minimize_payloads ? "checked" : ""}>
+        <span class="grow">Minimise data sent to model providers</span></label>
+      <label class="row"><input type="checkbox" id="use-planner" ${s && s.preferences.use_model_planner ? "checked" : ""}>
+        <span class="grow">Let the model write plans (otherwise use the deterministic template)</span></label>
+      <button class="btn" id="save-prefs">Save preferences</button>
+      <button class="btn danger" id="wipe-local">Delete all local data</button>
+    </div>
+
+    <div class="card">
+      <h3>Install on Android</h3>
+      <ol class="small">
+        <li>Open this page in Chrome on the phone.</li>
+        <li>Tap the three-dot menu, then <strong>Add to Home screen</strong> (or <strong>Install app</strong>).</li>
+        <li>Launch it from the home screen icon. It opens full-screen and works offline for saved records.</li>
+      </ol>
+      <p class="small muted">What works offline: reading all saved records and the whole interface.
+        What does not: running tasks, which requires the backend.</p>
+    </div>`;
+
+  bindSettings(s);
+  loadTools();
+}
+
+async function loadTools() {
+  try {
+    const { tools } = await API.tools();
+    $("#tool-list").innerHTML = tools.map((t) => `
+      <div class="row tool">
+        <div class="grow">
+          <strong>${esc(t.name)}</strong>
+          <div class="small muted">${esc(t.description)}</div>
+          <div class="small">${badge(t.implemented ? "implemented" : "not implemented", t.implemented ? "ok" : "muted")}
+            ${t.tested ? badge("tested", "ok") : badge("untested", "wait")}
+            ${t.effects ? badge("external effects", "err") : ""}
+            ${t.requires_credentials.length ? badge("needs credentials", "warn") : ""}
+            <span class="muted">timeout ${t.timeout}s</span></div>
+        </div>
+        <label class="switch"><input type="checkbox" data-tool="${esc(t.name)}" ${t.enabled ? "checked" : ""}></label>
+      </div>`).join("");
+    $$("[data-tool]").forEach((cb) => cb.onchange = async () => {
+      const perms = {};
+      $$("[data-tool]").forEach((c) => { perms[c.dataset.tool] = c.checked; });
+      try { await API.updateSettings({ tool_permissions: perms }); toast("Permissions saved", "ok"); }
+      catch (e) { toast("Failed: " + e.message, "err"); }
+    });
+  } catch {
+    $("#tool-list").innerHTML = `<p class="muted small">Server unreachable; permissions unavailable offline.</p>`;
+  }
+}
+
+function bindSettings(s) {
+  const saveSecrets = $("#save-secrets");
+  if (saveSecrets) saveSecrets.onclick = async () => {
+    const patch = {};
+    const map = { "sec-groq": "groq_api_key", "sec-gemini": "gemini_api_key",
+                  "sec-openrouter": "openrouter_api_key", "sec-openai": "openai_api_key",
+                  "sec-baseurl": "openai_base_url", "sec-model": "openai_model",
+                  "sec-openalex": "openalex_api_key" };
+    for (const [id, field] of Object.entries(map)) {
+      const v = $(`#${id}`).value.trim();
+      if (v) patch[field] = v;
+    }
+    if (!Object.keys(patch).length) { toast("Nothing to save", "warn"); return; }
+    try {
+      const res = await API.updateSecrets(patch);
+      toast("Credentials saved", "ok");
+      Object.keys(map).forEach((id) => { const el = $(`#${id}`); if (el) el.value = ""; });
+      await renderSettings();
+    } catch (e) { toast("Failed: " + e.message, "err"); }
+  };
+  const probe = $("#probe-model");
+  if (probe) probe.onclick = async () => {
+    $("#probe-result").textContent = "Testing…";
+    try {
+      const res = await API.probeModel({ prompt: "Reply with the single word: ready" });
+      $("#probe-result").textContent = `OK via ${res.provider}/${res.model}: ${res.text}`;
+    } catch (e) { $("#probe-result").textContent = "Failed: " + e.message; }
+  };
+  const exportLocal = $("#export-local");
+  if (exportLocal) exportLocal.onclick = async () => {
+    const pass = $("#backup-pass").value;
+    try {
+      const out = await DB.exportAll({ passphrase: pass });
+      download(out.filename, out.content);
+      // Verify the backup was actually written by re-reading it.
+      const parsed = JSON.parse(out.content);
+      const verified = out.encrypted ? "encrypted backup created" :
+        `verified: ${Object.values(parsed.counts).reduce((a, b) => a + b, 0)} records, checksum ${parsed.integrity.value.slice(0, 12)}…`;
+      $("#backup-result").textContent = `Backup saved as ${out.filename}. ${verified}`;
+      await DB.setMeta("last_backup", Date.now());
+    } catch (e) { $("#backup-result").textContent = "Export failed: " + e.message; }
+  };
+  const exportServer = $("#export-server");
+  if (exportServer) exportServer.onclick = async () => {
+    try {
+      const data = await API.exportServer();
+      download(`operator-server-export-${Date.now()}.json`, JSON.stringify(data, null, 2));
+      $("#backup-result").textContent = "Server export saved.";
+    } catch (e) { $("#backup-result").textContent = "Server export failed: " + e.message; }
+  };
+  const importFile = $("#import-file");
+  if (importFile) importFile.onchange = async (ev) => {
+    const file = ev.target.files[0];
+    if (!file) return;
+    const text = await file.text();
+    const pass = $("#backup-pass").value;
+    try {
+      const report = await DB.importAll(text, { passphrase: pass });
+      const total = Object.values(report.imported).reduce((a, b) => a + b, 0);
+      $("#backup-result").textContent =
+        `Imported ${total} records. Skipped ${report.duplicates} duplicates already present. ` +
+        JSON.stringify(report.imported);
+      await renderAll();
+    } catch (e) { $("#backup-result").textContent = "Import failed: " + e.message; }
+  };
+  const savePrefs = $("#save-prefs");
+  if (savePrefs) savePrefs.onclick = async () => {
+    try {
+      await API.updateSettings({
+        privacy_minimize_payloads: $("#privacy-min").checked,
+      });
+      toast("Preferences saved", "ok");
+    } catch (e) { toast("Failed: " + e.message, "err"); }
+  };
+  const wipe = $("#wipe-local");
+  if (wipe) wipe.onclick = async () => {
+    if (!confirm("Delete ALL local records on this device? Export a backup first. This cannot be undone.")) return;
+    await DB.clearAll();
+    toast("Local data deleted", "ok");
+    await renderAll();
+  };
+}
+
+function download(filename, content) {
+  const blob = new Blob([content], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = filename;
+  document.body.appendChild(a); a.click();
+  setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 500);
+}
+
+/* ---- command form ---- */
+document.addEventListener("DOMContentLoaded", () => {
+  $("#command-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const command = $("#command-input").value.trim();
+    if (!command) return;
+    const kind = $("#kind-select").value;
+    const projectId = $("#project-select").value || null;
+    const clientTaskId = `local_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+    if (!state.online || !state.authed) {
+      await DB.queueCommand({ command, kind, project_id: projectId, client_task_id: clientTaskId });
+      toast("Offline: command queued and will run when you reconnect", "warn", 4500);
+      $("#command-input").value = "";
+      return;
+    }
+    try {
+      const res = await API.submitCommand({
+        command, kind, project_id: projectId, client_task_id: clientTaskId,
+      });
+      await DB.put("tasks", res.task);
+      if (res.task && res.task.project_id) {
+        try { const p = await API.project(res.task.project_id); await DB.put("projects", p.project); } catch {}
+      }
+      $("#command-input").value = "";
+      toast("Task submitted", "ok");
+      await loadProjects();
+      await renderAll();
+    } catch (err) {
+      toast("Submit failed: " + err.message, "err");
+    }
+  });
+  $("#preview-btn").addEventListener("click", async () => {
+    const command = $("#command-input").value.trim();
+    if (!command) { toast("Enter a command first", "warn"); return; }
+    if (!state.online || !state.authed) { toast("Offline: preview needs the backend", "warn"); return; }
+    try {
+      const res = await API.previewCommand({ command, kind: $("#kind-select").value });
+      $("#preview-body").innerHTML = res.plan.map((s) =>
+        `<div class="step"><span class="dot"></span><span class="grow">${esc(s.title)}
+          <span class="muted small">[${esc(s.tool)}]</span></span>
+          ${s.effects ? badge("effects", "err") : ""}</div>`).join("") +
+        `<p class="small muted">Plan source: ${esc(res.source)}.
+          ${res.requires_approval ? "This plan contains steps with external effects and will pause for your approval." : ""}</p>`;
+      $("#preview-card").style.display = "block";
+    } catch (e) { toast("Preview failed: " + e.message, "err"); }
+  });
+  $("#ledger-filter").addEventListener("input", renderLedger);
+  $("#ledger-level").addEventListener("change", renderLedger);
+});

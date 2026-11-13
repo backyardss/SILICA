@@ -1,0 +1,297 @@
+"""Report assembly.
+
+Reports are built from REAL evidence collected during the task: search results,
+fetched pages, scholarly works and deterministic calculations. If the model is
+available it is asked to write prose that is strictly grounded in that evidence
+and told to mark anything uncertain. If it is not available, a structured
+deterministic report is produced instead - the task is never left without output.
+"""
+from __future__ import annotations
+
+import time
+from typing import Any
+
+from .gateway import ModelError, ModelGateway
+
+REPORT_SYSTEM = """You write evidence-grounded business reports.
+
+Hard rules:
+- Use ONLY the evidence supplied below. Never invent statistics, prices, suppliers,
+  contacts, dates, citations or quotations.
+- Cite sources inline as [n] using the numbering given. Every factual sentence needs a citation.
+- Clearly separate VERIFIED FACTS, ESTIMATES and ASSUMPTIONS. Label estimates.
+- Show calculation steps for any number, and label the assumptions that could change it.
+- If the evidence is weak or contradictory, say so plainly.
+- Do not give generic online-business advice; explain what the evidence actually supports.
+- Include a "What would change this conclusion" section.
+- End with a "Human actions required" list.
+- Give a clear "Recommendation": say plainly whether the evidence supports proceeding,
+  proceeding only with a small test first, or stopping. If the evidence is too weak to
+  judge, say that and recommend the cheapest way to obtain the missing evidence.
+  Do not assume the idea is worth pursuing.
+- Output GitHub-flavoured markdown only."""
+
+MAX_EVIDENCE_CHARS = 12000
+
+
+def build_evidence(events: list[dict[str, Any]], findings: list[dict[str, Any]],
+                   ) -> tuple[str, list[dict[str, Any]]]:
+    """Collect citable evidence and produce numbered sources."""
+    sources: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    blocks: list[str] = []
+    used = 0
+
+    def add_source(title: str, url: str, extra: str = "") -> int:
+        key = url or title
+        if key in seen:
+            return next(i for i, s in enumerate(sources, 1) if (s["url"] or s["title"]) == key)
+        seen.add(key)
+        sources.append({"title": title or url, "url": url, "extra": extra})
+        return len(sources)
+
+    for e in events:
+        data = e.get("data") or {}
+        if e.get("kind") == "step.result":
+            tool = e.get("tool")
+            output = data.get("output") or {}
+            if tool == "search_web" and isinstance(output, dict):
+                for r in output.get("results", [])[:8]:
+                    n = add_source(r.get("title", ""), r.get("url", ""), "search result")
+                    snippet = (r.get("snippet") or "")[:400]
+                    if used < MAX_EVIDENCE_CHARS:
+                        blocks.append(f"[{n}] {r.get('title', '')} — {r.get('url', '')}\n{snippet}")
+                        used += len(snippet) + 80
+            elif tool == "fetch_page" and isinstance(output, dict):
+                n = add_source(output.get("title", ""), output.get("url", ""),
+                               f"page fetched {output.get('published_at', '')}".strip())
+                text = (output.get("text") or "")[:2500]
+                if used < MAX_EVIDENCE_CHARS:
+                    blocks.append(f"[{n}] {output.get('title', '')} — {output.get('url', '')}\n{text}")
+                    used += len(text) + 80
+            elif tool in ("wikipedia", "scholarly_search", "worldbank_indicator"):
+                for s in e.get("files") or []:
+                    pass
+                for s in (e.get("data") or {}).get("sources", []) or []:
+                    pass
+                for src in (data.get("sources") or []):
+                    n = add_source(src.get("title", ""), src.get("url", ""), tool)
+                    if used < MAX_EVIDENCE_CHARS:
+                        blocks.append(f"[{n}] {src.get('title', '')} — {src.get('url', '')}")
+                        used += 120
+            elif tool in ("calc", "business_model", "supplier_cost", "table", "compare"):
+                text = _render_calc(tool, output)
+                if text and used < MAX_EVIDENCE_CHARS:
+                    blocks.append(f"[CALC {tool}]\n{text}")
+                    used += len(text)
+
+    # Findings recorded explicitly (with their own source info)
+    for f in findings[:40]:
+        n = add_source(f.get("title", ""), f.get("url", ""), f.get("publisher", ""))
+        excerpt = (f.get("excerpt") or "")[:500]
+        if used < MAX_EVIDENCE_CHARS:
+            blocks.append(f"[{n}] {f.get('title', '')} — {f.get('url', '')}\n"
+                          f"claim: {f.get('claim', '')}\n{excerpt}")
+            used += len(excerpt) + 100
+
+    return "\n\n".join(blocks), sources
+
+
+def _render_calc(tool: str, output: dict[str, Any]) -> str:
+    lines = []
+    if tool == "business_model":
+        lines.append(f"gross margin: {output.get('gross_margin_pct')}%")
+        lines.append(f"contribution per unit: {output.get('contribution_per_unit')}")
+        lines.append(f"break-even units/month: {output.get('break_even_units_monthly')}")
+        lines.append(f"monthly operating profit at expected volume: {output.get('monthly_operating_profit')}")
+        lines.append(f"initial cash requirement: {output.get('initial_cash_requirement')}")
+        for s in output.get("steps", []):
+            lines.append("  - " + s)
+        for r in output.get("risk_flags", []):
+            lines.append(f"  ! {r}")
+    elif tool == "supplier_cost":
+        lines.append(f"landed unit cost: {output.get('defect_adjusted_unit_cost')}")
+        if output.get("gross_margin_pct") is not None:
+            lines.append(f"gross margin at price: {output.get('gross_margin_pct')}%")
+        for s in output.get("steps", []):
+            lines.append("  - " + s)
+    elif tool == "calc":
+        for s in output.get("steps", []):
+            lines.append(f"  {s['name']} = {s['expression']} = {s['value']}")
+    elif tool == "table":
+        lines.append(f"columns: {output.get('columns')}")
+        for row in output.get("rows", [])[:8]:
+            lines.append(f"  {row}")
+        for k, v in (output.get("formulas") or {}).items():
+            lines.append(f"  formula {k}: {v}")
+    elif tool == "compare":
+        for item in output.get("ranking", [])[:6]:
+            lines.append(f"  #{item['rank']} {item['name']} score {item['weighted_score']}")
+    return "\n".join(lines)
+
+
+async def compose_report(command: str, kind: str, events: list[dict[str, Any]],
+                         findings: list[dict[str, Any]], gateway: ModelGateway | None,
+                         human_actions: list[dict[str, Any]] | None = None,
+                         ) -> tuple[str, list[dict[str, Any]], str]:
+    """Return (markdown, sources, generator)."""
+    evidence, sources = build_evidence(events, findings)
+    calculations = collect_calculations(events)
+    source_list = "\n".join(
+        f"[{i}] {s['title']} — {s['url']}" for i, s in enumerate(sources, 1)) or "(no sources collected)"
+    calc_block = ""
+    if calculations:
+        calc_block = "\n".join(
+            f"{c['tool']} inputs={_fmt(c['inputs'])} result={_fmt(c['result'])}"
+            for c in calculations)
+    actions_block = ""
+    if human_actions:
+        actions_block = "\n".join(
+            f"- {a.get('title', '')}: {a.get('next_step', '')}" for a in human_actions)
+    if gateway is not None:
+        try:
+            comp = await gateway.complete([
+                {"role": "system", "content": REPORT_SYSTEM},
+                {"role": "user", "content":
+                 f"Goal: {command}\nTask kind: {kind}\nToday: {time.strftime('%Y-%m-%d')}\n\n"
+                 f"SOURCES\n{source_list}\n\nEVIDENCE\n{evidence[:MAX_EVIDENCE_CHARS]}\n\n"
+                 + (f"DETERMINISTIC CALCULATIONS (these numbers are exact; use them verbatim "
+                    f"and never alter them)\n{calc_block}\n\n" if calc_block else "")
+                 + (f"HUMAN ACTIONS ALREADY QUEUED\n{actions_block}\n\n" if actions_block else "")
+                 + "Write the report now. If evidence is thin, say so explicitly and reduce claims "
+                   "to what the evidence supports."},
+            ], max_tokens=3000, temperature=0.25, retries=2)
+            if comp.text.strip():
+                return comp.text.strip(), sources, f"model:{comp.provider}:{comp.model}"
+        except ModelError:
+            pass
+    return (_deterministic_report(command, kind, evidence, sources, calculations, human_actions),
+            sources, "deterministic")
+
+
+CALC_TOOLS = ("calc", "business_model", "supplier_cost", "table", "worldbank_indicator")
+
+
+def collect_calculations(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Pull the deterministic computation results out of the ledger.
+
+    These are the only numbers in a report that are not model-generated, so they
+    are always shown in full with their inputs.
+    """
+    out: list[dict[str, Any]] = []
+    for e in events:
+        if e.get("kind") != "step.result" or e.get("tool") not in CALC_TOOLS:
+            continue
+        data = e.get("data") or {}
+        args = data.get("args") or {}
+        output = data.get("output")
+        if output is None:
+            continue
+        out.append({"tool": e.get("tool"), "inputs": args, "result": output,
+                    "summary": e.get("summary", "")})
+    return out
+
+
+def _render_calculations(calcs: list[dict[str, Any]]) -> list[str]:
+    lines: list[str] = []
+    for c in calcs:
+        lines.append(f"**{c['tool']}** — inputs: `{_fmt(c['inputs'])}`")
+        if isinstance(c["result"], dict):
+            for k, v in c["result"].items():
+                if isinstance(v, (dict, list)):
+                    continue
+                lines.append(f"- {k}: {v}")
+        else:
+            lines.append(f"- result: {c['result']}")
+        lines.append("")
+    return lines
+
+
+def _fmt(obj: Any) -> str:
+    try:
+        import json
+        return json.dumps(obj, separators=(",", ":"))[:300]
+    except Exception:  # noqa: BLE001
+        return str(obj)[:300]
+
+
+def _deterministic_report(command: str, kind: str, evidence: str,
+                          sources: list[dict[str, Any]],
+                          calculations: list[dict[str, Any]] | None = None,
+                          human_actions: list[dict[str, Any]] | None = None) -> str:
+    calculations = calculations or []
+    human_actions = human_actions or []
+    lines = [
+        "# Investigation report",
+        "",
+        f"**Goal:** {command}",
+        f"**Task kind:** {kind}",
+        f"**Generated:** {time.strftime('%Y-%m-%d %H:%M')} "
+        "(deterministic report — no model provider was reachable)",
+        "",
+        "> This report was assembled directly from collected evidence and deterministic "
+        "calculations because no model provider was available. Prose interpretation has "
+        "deliberately been omitted rather than invented. Every claim is limited to the "
+        "sources listed, and every number comes from a recorded calculation.",
+        "",
+        "## Verified facts",
+        "",
+    ]
+    if sources:
+        lines.append(f"{len(sources)} independent sources were retrieved and are listed below. "
+                     "Treat each source as the claim it makes; nothing here is asserted beyond "
+                     "what those sources state.")
+    else:
+        lines.append("_No sources were collected. This is a significant limitation: no factual "
+                     "claim in this report can be verified._")
+    lines += ["", "## Calculations (deterministic, inputs shown)", ""]
+    if calculations:
+        lines += _render_calculations(calculations)
+    else:
+        lines.append("_No calculations were recorded for this task._")
+    lines += ["", "## Estimates and assumptions", "",
+              "Every figure above depends on the inputs shown with it. The inputs for the "
+              "business model and supplier cost steps are assumptions, not observed data. "
+              "The result changes materially if any of the following differ:",
+              "",
+              "- actual unit cost at the quantity you would really order",
+              "- shipping, duty and defect rates",
+              "- achievable selling price and monthly volume",
+              "- fixed monthly costs",
+              "",
+              "## Sources collected", ""]
+    if sources:
+        for i, s in enumerate(sources, 1):
+            lines.append(f"{i}. [{s['title']}]({s['url']})")
+    else:
+        lines.append("_None._")
+    lines += ["", "## Risks and limitations", "",
+              "- Demand is not evidenced: no primary demand data (search volume, pre-orders or "
+              "paid-test conversion) was collected.",
+              "- Supplier terms are unconfirmed: no binding quote, minimum order quantity or "
+              "lead time was obtained.",
+              "- Competitive intensity and marketing cost were not quantified from the sources.",
+              "- The model provider was unavailable, so no interpretation of the evidence was "
+              "produced. This is a limitation of the report, not a judgement on the idea.",
+              "", "## Raw evidence", "", "```", evidence[:6000] or "(none)", "```", "",
+              "## Recommendation", "",
+              "The evidence gathered is not sufficient to recommend starting this business. "
+              "No primary demand data and no confirmed supplier terms were obtained, so the "
+              "profitability figures above are arithmetic on assumed inputs, not a forecast. "
+              "The defensible position is: do not commit money yet. Run the smallest possible "
+              "demand test first, and replace the assumed costs with real quotes. If either the "
+              "demand test or the quotes come back materially worse than the assumptions, the "
+              "right decision is to stop.",
+              "",
+              "## What would change this conclusion", "",
+              "- New supplier quotes with confirmed minimum order quantities and lead times.",
+              "- Primary demand data (search volume, pre-orders, or paid test conversion).",
+              "- Confirmed landed costs including duty, freight and defect rates.",
+              "", "## Human actions required", ""]
+    if human_actions:
+        for a in human_actions:
+            lines.append(f"- **{a.get('title', '')}** — {a.get('next_step', '')}")
+    else:
+        lines += ["- Review the sources above and confirm which claims to rely on.",
+                  "- Approve any test that involves spending money."]
+    return "\n".join(lines)

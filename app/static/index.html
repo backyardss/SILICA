@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b1020">
+  <meta name="description" content="Autonomous business research and operations agent.">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>AI Business Operator</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/static/icons/icon-192.png">
+  <link rel="icon" href="/static/icons/icon-192.png">
+  <link rel="stylesheet" href="/static/css/app.css">
+</head>
+<body>
+
+<!-- ============ LOGIN ============ -->
+<div id="login-screen" class="login-screen">
+  <form id="login-form" class="login-card">
+    <h1>AI Business Operator</h1>
+    <p class="muted small">Enter the operator token you configured on the server.</p>
+    <input id="token-input" type="password" placeholder="Operator token"
+           autocomplete="current-password" required>
+    <button class="btn primary" type="submit">Sign in</button>
+    <p id="login-error" class="err-text small"></p>
+    <p class="muted small">The token is exchanged for a session cookie. It is never stored in this page.</p>
+  </form>
+</div>
+
+<!-- ============ APP ============ -->
+<div id="app" style="display:none">
+  <header class="topbar">
+    <div class="brand">Operator</div>
+    <div class="grow"></div>
+    <span id="health" class="small muted">…</span>
+    <span id="net-status" class="net offline">…</span>
+    <button id="global-pause" class="btn tiny" data-paused="0">Pause worker</button>
+    <button id="logout-btn" class="btn tiny">Sign out</button>
+  </header>
+
+  <div id="offline-banner" class="offline-banner" style="display:none">
+    Offline: showing saved records only.
+  </div>
+
+  <main id="views">
+    <!-- A. COMMAND CENTRE -->
+    <section id="view-command" class="view">
+      <div class="card">
+        <h2>Command centre</h2>
+        <form id="command-form">
+          <textarea id="command-input" rows="3"
+            placeholder="e.g. Investigate whether starting a small clothing business is worthwhile"></textarea>
+          <div class="row gap wrap">
+            <select id="kind-select">
+              <option value="general">General</option>
+              <option value="business_investigation">Business investigation</option>
+              <option value="research">Research</option>
+              <option value="development">Development</option>
+              <option value="marketing">Marketing</option>
+            </select>
+            <select id="project-select">
+              <option value="">+ New project from this command</option>
+            </select>
+          </div>
+          <div class="row gap wrap">
+            <button class="btn primary" type="submit">Submit command</button>
+            <button class="btn" type="button" id="preview-btn">Preview plan</button>
+          </div>
+        </form>
+        <div id="preview-card" class="preview-card" style="display:none">
+          <h3>Planned steps (not executed)</h3>
+          <div id="preview-body"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="row"><h3 class="grow">Recent tasks</h3>
+          <span id="storage-indicator" class="small muted"></span></div>
+        <div id="recent-tasks"></div>
+      </div>
+    </section>
+
+    <!-- B. PROJECT WORKSPACE -->
+    <section id="view-workspace" class="view" style="display:none">
+      <div class="card">
+        <h2>Project workspace</h2>
+        <select id="ws-project-select"></select>
+      </div>
+      <div id="workspace-body"></div>
+    </section>
+
+    <!-- C. ACTIVITY LEDGER -->
+    <section id="view-ledger" class="view" style="display:none">
+      <div class="card">
+        <h2>Activity ledger</h2>
+        <p class="muted small">Every tool call, source, outcome, error, retry and approval, as recorded.</p>
+        <div class="row gap wrap">
+          <input id="ledger-filter" class="grow" placeholder="Search events…">
+          <select id="ledger-level">
+            <option value="">All levels</option>
+            <option value="info">Info</option>
+            <option value="warning">Warning</option>
+            <option value="error">Error</option>
+          </select>
+        </div>
+      </div>
+      <div id="ledger-body"></div>
+    </section>
+
+    <!-- D. HUMAN-ACTION QUEUE -->
+    <section id="view-actions" class="view" style="display:none">
+      <div class="card">
+        <h2>Human-action queue</h2>
+        <p id="actions-summary" class="muted small"></p>
+        <p class="muted small">The agent keeps working on independent tasks while these wait for you.</p>
+      </div>
+      <div id="actions-body"></div>
+    </section>
+
+    <!-- E. SETTINGS -->
+    <section id="view-settings" class="view" style="display:none">
+      <div id="settings-body"></div>
+    </section>
+  </main>
+
+  <nav class="nav">
+    <button class="nav-btn active" data-view="command">Command</button>
+    <button class="nav-btn" data-view="workspace">Project</button>
+    <button class="nav-btn" data-view="ledger">Ledger</button>
+    <button class="nav-btn" data-view="actions">Actions</button>
+    <button class="nav-btn" data-view="settings">Settings</button>
+  </nav>
+</div>
+
+<div id="toast" class="toast"></div>
+<div id="file-modal" class="modal" style="display:none"></div>
+
+<script src="/static/js/db.js"></script>
+<script src="/static/js/api.js"></script>
+<script src="/static/js/app.js"></script>
+</body>
+</html>

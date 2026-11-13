@@ -1,0 +1,29 @@
+# secrets and local state
+.env
+data/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# node (not used by the app, but keep it out)
+node_modules/
+
+# os / editor
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# exports / backups produced locally
+operator-backup-*.json
+operator-backup-*.enc.json
+operator-server-export-*.json

@@ -1,0 +1,34 @@
+# Render Blueprint. Free plan note: free web services spin down when idle and
+# cold-start on the next request. The app tolerates this by resuming tasks from
+# durable checkpoints, but tasks cannot progress while the instance is asleep.
+services:
+  - type: web
+    name: ai-business-operator
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: OPERATOR_TOKEN
+        generateValue: true   # Render generates a long random value; read it in the dashboard
+      - key: COOKIE_SECURE
+        value: "1"
+      - key: DATA_DIR
+        value: /data
+      - key: DEFAULT_PROVIDER
+        value: pollinations
+      # Optional providers (leave unset to keep the keyless default)
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: OPENALEX_API_KEY
+        sync: false
+    disk:
+      name: operator-data
+      mountPath: /data
+      sizeGB: 1
