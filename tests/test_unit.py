@@ -264,10 +264,11 @@ def test_plan_dependencies_never_self_reference():
 def test_search_results_filtered_for_relevance():
     """A general backend sometimes answers a specific query with an unrelated page.
 
-    Those hits must not be recorded as evidence, but a live backend must never be
-    made to look empty: if nothing is relevant, the original list is kept.
+    Those hits must not be recorded as evidence. Unrelated pages are dropped by
+    term match; dictionary-style pages are dropped by domain, since a definition
+    of a query acronym is not a source about suppliers, prices or demand.
     """
-    from app.tools.research import _filter_relevant
+    from app.tools.research import _filter_relevant, _is_low_value
     query = "top reusable water bottle brands price 2024"
     results = [
         {"title": "Top - definition of top by The Free Dictionary",
@@ -278,9 +279,24 @@ def test_search_results_filtered_for_relevance():
     ]
     kept = _filter_relevant(query, results)
     assert len(kept) == 1 and "Wirecutter" in kept[0]["title"]
-    # nothing relevant -> keep the original rather than returning nothing
-    junk = [{"title": "Top Games", "url": "https://topgames.gg", "snippet": ""}]
-    assert _filter_relevant("reusable water bottle market size", junk) == junk
+
+    # A dictionary entry for a query acronym is dropped by domain even though the
+    # query terms appear in it (this is what polluted the MOQ research).
+    moq = [{"title": "MOQ Definition & Meaning - Merriam-Webster",
+            "url": "https://www.merriam-webster.com/dictionary/MOQ",
+            "snippet": "minimum order quantity"},
+           {"title": "Supplier MOQs explained for small retailers",
+            "url": "https://example.com/moq-guide",
+            "snippet": "minimum order quantity and lead time"}]
+    kept2 = _filter_relevant("minimum order quantity supplier", moq)
+    assert [r["url"] for r in kept2] == ["https://example.com/moq-guide"]
+    assert _is_low_value("https://www.merriam-webster.com/dictionary/MOQ")
+    assert not _is_low_value("https://www.supplier.example.com/pricing")
+    # An unusual query with no matching terms falls back to the domain-filtered set
+    # rather than returning nothing.
+    odd = [{"title": "Wholesale textiles", "url": "https://example.org/t",
+            "snippet": "trade directory"}]
+    assert _filter_relevant("zzzq", odd) == odd
 
 
 def test_human_action_queue_roundtrip():

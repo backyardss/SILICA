@@ -99,12 +99,20 @@ class ToolSearchWeb(Tool):
                       "Try a narrower query or retry later.",
                 summary=f"search_web: 0 results for {query!r}",
             )
-        results = _filter_relevant(query, results)
+        filtered = _filter_relevant(query, results)
+        if not filtered:
+            return ToolResult(
+                ok=False,
+                error="Search returned only pages that are not evidence for this question "
+                      "(for example dictionary or text-generator sites). Try a more "
+                      "specific query.",
+                summary=f"search_web: {len(results)} raw results, 0 usable for {query!r}",
+            )
         return ToolResult(
-            ok=True, output={"query": query, "results": results},
-            summary=f"search_web: {len(results)} results for {query!r}",
+            ok=True, output={"query": query, "results": filtered},
+            summary=f"search_web: {len(filtered)} results for {query!r}",
             sources=[{"title": r["title"], "url": r["url"], "retrieved": time.strftime("%Y-%m-%d")}
-                     for r in results],
+                     for r in filtered],
         )
 
 
@@ -114,25 +122,53 @@ _STOPWORDS = frozenset({
     "over", "under", "about", "your", "you", "our", "its", "his", "her", "their",
 })
 
+# Sites that are not evidence for a business question. A dictionary entry for an
+# acronym in the query ("MOQ") or a text-generator page is not a source about
+# suppliers, prices or demand, and recording it as one would overstate the
+# research. Matched on the host, so subdomains are covered too.
+_LOW_VALUE_DOMAINS = frozenset({
+    "merriam-webster.com", "dictionary.com", "thefreedictionary.com",
+    "dictionary.cambridge.org", "collinsdictionary.com", "vocabulary.com",
+    "wordreference.com", "lingojam.com", "yourdictionary.com",
+})
+
+
+def _host_of(url: str) -> str:
+    try:
+        host = urllib.parse.urlparse(url).netloc.lower()
+    except Exception:  # noqa: BLE001
+        return ""
+    return host[4:] if host.startswith("www.") else host
+
+
+def _is_low_value(url: str) -> bool:
+    host = _host_of(url)
+    return any(host == d or host.endswith("." + d) for d in _LOW_VALUE_DOMAINS)
+
 
 def _filter_relevant(query: str, results: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Drop results that share no meaningful word with the query.
+    """Drop results that share no meaningful word with the query, or come from a
+    site that is not evidence for a business question.
 
     A general search backend sometimes answers a specific query with an unrelated
     popular page (for example a dictionary entry for a word in the query). Those
-    would otherwise be recorded as evidence. If the filter would remove every
-    result, the original list is kept so a live backend never looks empty.
+    would otherwise be recorded as evidence. The term filter is relaxed to the
+    domain-filtered set when it would remove everything, so a live backend never
+    looks empty for a merely unusual query. Low-value domains are dropped outright:
+    returning nothing is better than recording a dictionary page as a business
+    source.
     """
     terms = {t for t in re.findall(r"[a-z0-9]{3,}", query.lower())
              if t not in _STOPWORDS and not t.isdigit()}
+    candidates = [r for r in results if not _is_low_value(r.get("url", ""))]
     if not terms:
-        return results
+        return candidates
     kept = []
-    for r in results:
+    for r in candidates:
         hay = f"{r.get('title','')} {r.get('snippet','')} {r.get('url','')}".lower()
         if any(t in hay for t in terms):
             kept.append(r)
-    return kept or results
+    return kept or candidates
 
 
 class ToolFetchPage(Tool):
