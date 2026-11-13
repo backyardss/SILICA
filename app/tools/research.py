@@ -69,13 +69,14 @@ class ToolSearchWeb(Tool):
         backends_used: list[str] = []
         errors: list[str] = []
 
-        def _search() -> list[dict[str, Any]]:
+        def _search(q: str = "") -> list[dict[str, Any]]:
             from ddgs import DDGS
+            use = (q or query).strip()
             collected: list[dict[str, Any]] = []
             seen: set[str] = set()
             for backend in ("bing", "google", "yahoo"):
                 try:
-                    for item in DDGS().text(query, max_results=max_results, backend=backend):
+                    for item in DDGS().text(use, max_results=max_results, backend=backend):
                         href = item.get("href") or item.get("url") or ""
                         if href and href not in seen:
                             seen.add(href)
@@ -92,6 +93,24 @@ class ToolSearchWeb(Tool):
             return collected
 
         results = await asyncio.to_thread(_search)
+        filtered = _filter_relevant(query, results) if results else []
+
+        # Free search backends degrade in a specific way: a long keyword-stuffed
+        # query makes them match a single common word, or return nothing at all.
+        # "small clothing business market demand statistics" came back as a
+        # dictionary entry for "small". Retrying with the core terms removed and
+        # then with a two/three-word phrase often reaches real pages.
+        simplified_used: list[str] = []
+        for attempt_query in _simplify_queries(query):
+            if filtered:
+                break
+            more = await asyncio.to_thread(lambda q=attempt_query: _search(q))
+            if not more:
+                continue
+            simplified_used.append(attempt_query)
+            results = results + more if results else more
+            filtered = _filter_relevant(attempt_query, more)
+
         if not results:
             return ToolResult(
                 ok=False,
@@ -99,17 +118,19 @@ class ToolSearchWeb(Tool):
                       "Try a narrower query or retry later.",
                 summary=f"search_web: 0 results for {query!r}",
             )
-        filtered = _filter_relevant(query, results)
         if not filtered:
             return ToolResult(
                 ok=False,
                 error="Search returned only pages that are not evidence for this question "
-                      "(for example dictionary or text-generator sites). Try a more "
-                      "specific query.",
+                      "(dictionary, thesaurus, shopping or unrelated pages), even after "
+                      "retrying with a shorter query. The free search backends are "
+                      "returning poor matches; this is reported rather than recorded as "
+                      "evidence.",
                 summary=f"search_web: {len(results)} raw results, 0 usable for {query!r}",
             )
         return ToolResult(
-            ok=True, output={"query": query, "results": filtered},
+            ok=True, output={"query": query, "results": filtered,
+                             "simplified_queries": simplified_used},
             summary=f"search_web: {len(filtered)} results for {query!r}",
             sources=[{"title": r["title"], "url": r["url"], "retrieved": time.strftime("%Y-%m-%d")}
                      for r in filtered],
@@ -130,7 +151,29 @@ _LOW_VALUE_DOMAINS = frozenset({
     "merriam-webster.com", "dictionary.com", "thefreedictionary.com",
     "dictionary.cambridge.org", "collinsdictionary.com", "vocabulary.com",
     "wordreference.com", "lingojam.com", "yourdictionary.com",
+    # Reference and conversion sites that match a word in the query but carry no
+    # evidence: a "small" query pulled in a thesaurus and a PDF tool.
+    "thesaurus.com", "thesaurus.net", "synonyms.com", "powerthesaurus.org",
+    "smallpdf.com", "ilovepdf.com", "quillbot.com", "grammarly.com",
+    "translate.google.com", "sci-hub.se",
 })
+
+# Journals and publishers whose name is an ordinary English word. A query term
+# such as "small" matches the title "Small - Wiley Online Library", which is a
+# nanoscience journal, not evidence about a small business.
+_LOW_VALUE_TITLE_PATTERNS = (
+    "synonyms & antonyms", "synonyms and antonyms", "definition of",
+    "meaning, origin", "etymology", "dictionary",
+)
+
+# Words too common to establish that a page is about the query. A page matching
+# only these is not evidence, even if it matches the query literally.
+_GENERIC_TERMS = frozenset({
+    "small", "business", "start", "starting", "startup", "company", "market",
+    "investigate", "whether", "worthwhile", "research", "report", "guide",
+    "information", "online", "free", "best", "new", "using", "make", "made",
+})
+
 
 
 def _host_of(url: str) -> str:
@@ -146,29 +189,104 @@ def _is_low_value(url: str) -> bool:
     return any(host == d or host.endswith("." + d) for d in _LOW_VALUE_DOMAINS)
 
 
-def _filter_relevant(query: str, results: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Drop results that share no meaningful word with the query, or come from a
-    site that is not evidence for a business question.
+def _is_low_value_title(title: str) -> bool:
+    t = title.lower()
+    return any(p in t for p in _LOW_VALUE_TITLE_PATTERNS)
 
-    A general search backend sometimes answers a specific query with an unrelated
-    popular page (for example a dictionary entry for a word in the query). Those
-    would otherwise be recorded as evidence. The term filter is relaxed to the
-    domain-filtered set when it would remove everything, so a live backend never
-    looks empty for a merely unusual query. Low-value domains are dropped outright:
-    returning nothing is better than recording a dictionary page as a business
-    source.
+
+def _distinctive_terms(query: str) -> set[str]:
+    """Query words that carry meaning for this question.
+
+    Generic words are removed because matching one of them proves nothing: the
+    query "small clothing business" and the page "Small - Wiley Online Library"
+    share "small" and are otherwise unrelated.
     """
     terms = {t for t in re.findall(r"[a-z0-9]{3,}", query.lower())
              if t not in _STOPWORDS and not t.isdigit()}
-    candidates = [r for r in results if not _is_low_value(r.get("url", ""))]
+    distinctive = terms - _GENERIC_TERMS
+    # If every word was generic ("start a business"), fall back to all of them
+    # rather than filtering on an empty set.
+    return distinctive or terms
+
+
+def _filter_relevant(query: str, results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep only results that are plausibly evidence for this query.
+
+    A general search backend answers a specific query with unrelated popular
+    pages. Two failure modes were observed in practice and are handled here:
+
+      * A single shared word was enough to keep a page, so "small" matched a
+        thesaurus, a PDF tool and a nanoscience journal called "Small".
+      * A page matching only generic words ("business", "market") is not
+        evidence for the specific question being asked.
+
+    Ranking, not just filtering: a result matching several distinctive terms is
+    more likely to be on topic, so the best matches are returned first and the
+    weakest are dropped. If nothing scores, an empty list is returned and the
+    caller reports that no usable evidence was found - recording an unrelated
+    page as a source would overstate the research.
+    """
+    candidates = [
+        r for r in results
+        if not _is_low_value(r.get("url", "")) and not _is_low_value_title(r.get("title", ""))
+    ]
+    terms = _distinctive_terms(query)
     if not terms:
         return candidates
-    kept = []
+
+    scored: list[tuple[int, int, dict[str, Any]]] = []
     for r in candidates:
-        hay = f"{r.get('title','')} {r.get('snippet','')} {r.get('url','')}".lower()
-        if any(t in hay for t in terms):
-            kept.append(r)
-    return kept or candidates
+        title = (r.get("title") or "").lower()
+        body = f"{r.get('snippet','')} {r.get('url','')}".lower()
+        matched = [t for t in terms if t in title or t in body]
+        if not matched:
+            continue
+        # A term in the title says more about the page than one buried in a
+        # snippet, so it counts double when ordering.
+        weight = sum(2 if t in title else 1 for t in matched)
+        scored.append((len(matched), weight, r))
+
+    if not scored:
+        return []
+
+    # Require more than one distinctive term when the query offers them. A single
+    # shared word is not evidence: "clothing" alone matched Nordstrom, Macy's and
+    # ASOS for a query about market demand. With two terms required, a page must
+    # be about the subject and the question, not just one of them.
+    need = min(2, len(terms))
+    scored = [s for s in scored if s[0] >= need]
+    if not scored:
+        return []
+    scored.sort(key=lambda triple: (triple[0], triple[1]), reverse=True)
+    return [r for _, _, r in scored]
+
+
+def _simplify_queries(query: str) -> list[str]:
+    """Shorter variants of a query, for retrying a failed search.
+
+    Free search backends match long keyword-stuffed queries poorly: they latch
+    onto one common word ("small") and return a dictionary or shopping page. The
+    variants below drop words that carry no search value and try progressively
+    shorter, more literal phrasings. The original query is never repeated, so a
+    failed search does not simply retry itself.
+    """
+    words = [w for w in re.findall(r"[A-Za-z0-9][A-Za-z0-9'&-]*", query)
+             if w.lower() not in _STOPWORDS and w.lower() not in _GENERIC_TERMS]
+    variants: list[str] = []
+    if len(words) >= 2:
+        variants.append(" ".join(words[:4]))
+    if len(words) >= 3:
+        variants.append(" ".join(words[:3]))
+    if len(words) >= 2:
+        variants.append(" ".join(words[:2]))
+    seen: set[str] = set()
+    out: list[str] = []
+    for v in variants:
+        v = v.strip()
+        if v and v.lower() != query.strip().lower() and v.lower() not in seen:
+            seen.add(v.lower())
+            out.append(v)
+    return out
 
 
 class ToolFetchPage(Tool):

@@ -292,11 +292,42 @@ def test_search_results_filtered_for_relevance():
     assert [r["url"] for r in kept2] == ["https://example.com/moq-guide"]
     assert _is_low_value("https://www.merriam-webster.com/dictionary/MOQ")
     assert not _is_low_value("https://www.supplier.example.com/pricing")
-    # An unusual query with no matching terms falls back to the domain-filtered set
-    # rather than returning nothing.
+    # An unusual query matching nothing is reported as no usable evidence. The old
+    # behaviour kept the whole domain-filtered set here, which is how an unrelated
+    # page ("Small - Wiley Online Library" for a query containing "small") ended up
+    # recorded as a source. Returning nothing lets the caller report the gap.
     odd = [{"title": "Wholesale textiles", "url": "https://example.org/t",
             "snippet": "trade directory"}]
-    assert _filter_relevant("zzzq", odd) == odd
+    assert _filter_relevant("zzzq", odd) == []
+
+    # Junk observed in a real clothing-business run must not survive. Each of these
+    # matched only a generic word from the query ("small" or "investigate").
+    query = "Investigate whether starting a small clothing business is worthwhile"
+    junk = [
+        {"title": "SMALL Synonyms & Antonyms | Thesaurus.com",
+         "url": "https://www.thesaurus.com/browse/small", "snippet": ""},
+        {"title": "Smallpdf - A Free Solution to all your PDF Problems",
+         "url": "https://smallpdf.com/", "snippet": ""},
+        {"title": "Small - Wiley Online Library",
+         "url": "https://onlinelibrary.wiley.com/journal/16136829", "snippet": ""},
+        {"title": "Small | Nanoscience & Nanotechnology Journal",
+         "url": "https://onlinelibrary.wiley.com/journal/16136829", "snippet": ""},
+        {"title": "Investigate - Etymology, Origin & Meaning - Etymonline",
+         "url": "https://www.etymonline.com/word/investigate", "snippet": ""},
+    ]
+    assert _filter_relevant(query, junk) == []
+
+    # Genuine on-topic results survive the same filter and keep their order.
+    good = [
+        {"title": "Clothing industry - Wikipedia",
+         "url": "https://en.wikipedia.org/wiki/Clothing_industry",
+         "snippet": "clothing manufacturing"},
+        {"title": "Sourcing clothing suppliers and minimum order quantities",
+         "url": "https://example.com/sourcing",
+         "snippet": "clothing supplier MOQ for a small brand"},
+    ]
+    kept3 = _filter_relevant(query, good)
+    assert [r["url"] for r in kept3] == [r["url"] for r in good]
 
 
 def test_report_retries_at_smaller_budget_on_token_exhaustion():

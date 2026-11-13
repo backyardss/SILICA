@@ -58,6 +58,15 @@ class ProviderSpec:
     model: str
     api_key: str = ""
     keyless: bool = False
+    # Reasoning models (gpt-oss and similar) spend the token budget on hidden
+    # reasoning before writing any answer. With a tight max_tokens they return
+    # empty content and finish_reason "length". Asking for low effort keeps them
+    # inside the budget; see _call_once.
+    reasoning: bool = False
+
+
+# Reasoning models that must be asked to think briefly, or they return nothing.
+_REASONING_MODEL_MARKERS = ("gpt-oss", "o1", "o3", "o4", "deepseek-r1", "reasoning")
 
 
 class ModelGateway:
@@ -102,8 +111,9 @@ class ModelGateway:
         specs: list[ProviderSpec] = []
         pool: dict[str, ProviderSpec] = {
             "pollinations": ProviderSpec(
-                "pollinations", "https://text.pollinations.ai/openai", "openai",
-                api_key=s.pollinations_token, keyless=not s.pollinations_token),
+                "pollinations", "https://text.pollinations.ai/openai", "openai-fast",
+                api_key=s.pollinations_token, keyless=not s.pollinations_token,
+                reasoning=True),
             "groq": ProviderSpec(
                 "groq", "https://api.groq.com/openai/v1", s.groq_model, s.groq_api_key),
             "gemini": ProviderSpec(
@@ -153,36 +163,51 @@ class ModelGateway:
                 "No model provider is configured. Add a key in Settings or enable the "
                 "keyless default.", retryable=False)
 
-        # Skip providers that are in a rate-limit cooldown unless they are the only one.
-        live = [p for p in specs if self._cooldown_active(p.name) <= 0]
-        cooling = [p for p in specs if self._cooldown_active(p.name) > 0]
-        ordered = live + cooling
-
         errors: list[str] = []
-        for spec in ordered:
-            wait = self._cooldown_active(spec.name)
-            if wait > 0:
-                # Only provider available is rate-limited: wait it out (bounded).
-                if wait <= MAX_RATE_LIMIT_WAIT and len(ordered) == 1:
-                    await asyncio.sleep(wait + 0.5)
-                else:
-                    errors.append(f"{spec.name}: rate limited, {int(wait)}s cooldown remaining")
+        # One bounded wait-and-retry pass. A keyless provider rate-limits per IP
+        # (the free tier allows one reply every 45 s), and a multi-step task makes
+        # several calls. Without this, the first 429 would fail the whole task even
+        # though waiting a few seconds would have succeeded.
+        for pass_no in range(2):
+            live = [p for p in specs if self._cooldown_active(p.name) <= 0]
+            cooling = [p for p in specs if self._cooldown_active(p.name) > 0]
+            ordered = live + cooling
+
+            for spec in ordered:
+                wait = self._cooldown_active(spec.name)
+                if wait > 0:
+                    # Only provider available is rate-limited: wait it out (bounded).
+                    if wait <= MAX_RATE_LIMIT_WAIT and len(ordered) == 1:
+                        await asyncio.sleep(wait + 0.5)
+                    else:
+                        errors.append(f"{spec.name}: rate limited, {int(wait)}s cooldown remaining")
+                        continue
+                try:
+                    comp = await self._call_with_retries(
+                        spec, messages, temperature=temperature, max_tokens=max_tokens,
+                        json_mode=json_mode, retries=retries)
+                    self._cooldown.pop(spec.name, None)
+                    self._record(comp, ok=True)
+                    return comp
+                except ModelError as exc:
+                    errors.append(f"{spec.name}: {exc}")
+                    if self.usage_sink is not None:
+                        try:
+                            self.usage_sink(spec.name, spec.model, 0, 0, False, str(exc)[:200])
+                        except Exception:  # noqa: BLE001
+                            pass
                     continue
-            try:
-                comp = await self._call_with_retries(
-                    spec, messages, temperature=temperature, max_tokens=max_tokens,
-                    json_mode=json_mode, retries=retries)
-                self._cooldown.pop(spec.name, None)
-                self._record(comp, ok=True)
-                return comp
-            except ModelError as exc:
-                errors.append(f"{spec.name}: {exc}")
-                if self.usage_sink is not None:
-                    try:
-                        self.usage_sink(spec.name, spec.model, 0, 0, False, str(exc)[:200])
-                    except Exception:  # noqa: BLE001
-                        pass
-                continue
+
+            # Every provider failed. If a rate limit was the only reason and the
+            # shortest cooldown is worth waiting for, sleep and try once more.
+            if pass_no == 0:
+                waits = [self._cooldown_active(p.name) for p in specs]
+                shortest = min((w for w in waits if w > 0), default=0.0)
+                if shortest and shortest <= MAX_RATE_LIMIT_WAIT:
+                    await asyncio.sleep(shortest + 0.5)
+                    continue
+            break
+
         raise ModelError(
             "All model providers failed. " + " | ".join(errors), retryable=True)
 
@@ -212,6 +237,10 @@ class ModelGateway:
             "temperature": temperature,
             "max_tokens": max_tokens,
         }
+        # A reasoning model given a tight budget spends all of it thinking and
+        # returns empty content. Asking for low effort leaves room for the answer.
+        if spec.reasoning or any(m in spec.model.lower() for m in _REASONING_MODEL_MARKERS):
+            body["reasoning_effort"] = "low"
         if json_mode:
             body["response_format"] = {"type": "json_object"}
         headers = {"Content-Type": "application/json"}
@@ -255,6 +284,21 @@ class ModelGateway:
         except (KeyError, IndexError, TypeError) as exc:
             raise ModelError(f"unexpected response shape: {str(data)[:200]}",
                              provider=spec.name, retryable=False) from exc
+        # A reasoning model that ran out of budget returns empty content. Treating
+        # that as success would record a blank report, so retry with a bigger budget.
+        if not text.strip():
+            finish = ""
+            try:
+                finish = data["choices"][0].get("finish_reason") or ""
+            except (KeyError, IndexError, TypeError):
+                pass
+            if finish == "length" or (data.get("usage") or {}).get("completion_tokens"):
+                raise ModelError(
+                    f"empty response (finish_reason={finish or 'unknown'}): the model used "
+                    f"its {max_tokens}-token budget without producing an answer",
+                    provider=spec.name, retryable=True)
+            raise ModelError("empty response from provider",
+                             provider=spec.name, retryable=True)
         usage = data.get("usage") or {}
         return Completion(
             text=text, provider=spec.name,

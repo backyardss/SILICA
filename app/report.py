@@ -397,13 +397,15 @@ def _deterministic_report(command: str, kind: str, evidence: str,
         "is limited to the sources listed, and every number comes from a recorded "
         "calculation.",
         "",
-        "## Verified facts",
+        "## Sources collected",
         "",
     ]
     if sources:
-        lines.append(f"{len(sources)} independent sources were retrieved and are listed below. "
-                     "Treat each source as the claim it makes; nothing here is asserted beyond "
-                     "what those sources state.")
+        lines.append(
+            f"{len(sources)} sources were retrieved and are listed below. These are "
+            "claims made by their publishers, not facts this report verified: nothing "
+            "here is asserted beyond what those sources state, and no source was "
+            "independently cross-checked.")
     else:
         lines.append("_No sources were collected. This is a significant limitation: no factual "
                      "claim in this report can be verified._")

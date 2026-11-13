@@ -294,6 +294,13 @@ def build_plan(command: str, kind: str, registry: Registry, permissions: dict[st
     for n, s in enumerate(filtered):
         s = dict(s)
         s["depends_on"] = [kept[d] for d in (s.get("depends_on") or []) if d in kept]
+        # Mark evidence-gathering steps optional here too. The model path does this
+        # in normalise_plan; without it on the template path a failed search fails
+        # the whole task, even though the report can still be written from the
+        # evidence that was collected.
+        tool = registry.get(s["tool"])
+        s["optional"] = bool(s.get("optional")) or (
+            tool is not None and tool.name in OPTIONAL_BY_DEFAULT)
         filtered[n] = s
     return filtered[:max_steps], source
 
