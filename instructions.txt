@@ -1,0 +1,351 @@
+AI BUSINESS OPERATOR - INSTRUCTIONS
+===================================
+
+A plain-English guide to what this is, how to set it up, and how to use it
+from your phone.
+
+Written for someone who does not want to read code. Anything that needs a
+computer is clearly marked. Nothing here asks you to pay for anything.
+
+
+------------------------------------------------------------------
+1. WHAT THIS IS
+------------------------------------------------------------------
+
+It is a private assistant that researches business ideas for you and writes
+up what it finds, with sources.
+
+You type a goal, for example:
+
+    "Investigate whether starting a small clothing business is worthwhile."
+
+It then:
+
+  - searches the web for real information
+  - collects sources and keeps the links
+  - works out costs, margins and break-even with actual arithmetic
+  - writes a report you can read and export
+  - makes a separate to-do list of things only you can do
+    (phone a supplier, sign something, approve a purchase)
+
+It is honest about limits. If the evidence is weak, it says so. If a fact
+cannot be found, it does not make one up. If the numbers say the idea is
+poor, it will tell you that instead of flattering you.
+
+
+------------------------------------------------------------------
+2. WHAT IT IS NOT
+------------------------------------------------------------------
+
+  - It is not a chatbot. It does not chat for fun.
+  - It does not spend money. Ever. It cannot buy anything.
+  - It does not sign contracts or send messages for you.
+  - It does not run by itself on your phone. See the next section -
+    this matters.
+
+
+------------------------------------------------------------------
+3. HOW IT FITS TOGETHER (READ THIS ONCE)
+------------------------------------------------------------------
+
+There are two parts:
+
+  THE APP on your phone   - the buttons and screens you tap
+  THE SERVER              - the part that does the actual work
+
+The server must be running somewhere for the app to work. It is like a
+TV remote and the TV: the remote is useless on its own.
+
+You have two ways to have a server:
+
+  OPTION A - Run it on a free website host (best; works anywhere)
+  OPTION B - Run it on the same phone using Termux (advanced; fiddly)
+
+OPTION A is recommended. Once set up, it keeps working, and you just tap
+the app. Section 5 covers it.
+
+
+------------------------------------------------------------------
+4. WHAT IS IN THIS REPOSITORY
+------------------------------------------------------------------
+
+  dist/business-operator.apk   <- the Android app you install
+  instructions.txt             <- this file
+  README.md                    <- technical overview
+  DEPLOYMENT.md                <- detailed deployment notes
+  ARCHITECTURE.md              <- how it is built and why
+  app/                         <- the server code
+  android/                     <- the source used to build the APK
+  tests/                       <- automated tests
+  dist/ai-business-operator.tar.gz <- the server, ready to unpack
+
+
+------------------------------------------------------------------
+5. SETTING UP THE SERVER (DO THIS FIRST)
+------------------------------------------------------------------
+
+The app cannot work until a server exists. Choose one of these.
+
+--- OPTION A: free host (recommended) -----------------------------
+
+You need a free account on a hosting service. This is the only part that
+needs a computer and a sign-up.
+
+  1. Make a free account at https://render.com
+
+  2. Put this repository on your GitHub account (it is already there
+     if you are reading this from GitHub).
+
+  3. In Render, choose "New" then "Blueprint", and point it at this
+     repository. It reads the render.yaml file and sets everything up.
+
+  4. When it finishes, Render shows you a web address, like:
+         https://your-name.onrender.com
+     Write it down. You need it in step 6.
+
+  5. The first visit will ask for a token. Render generates it for you -
+     look under the service's "Environment" tab for OPERATOR_TOKEN.
+     Copy that value.
+
+A note on free hosting: free services usually fall asleep when nobody uses
+them, and wake up when you visit. The first tap may take up to a minute.
+That is normal, not a fault.
+
+--- OPTION B: on the phone itself (advanced) -----------------------
+
+If you do not want a host, you can run the server on the phone:
+
+  1. Install "Termux" from F-Droid (not the Play Store version).
+  2. In Termux run:
+         pkg install python git
+         git clone <this repository's address>
+         cd Cons
+         ./install.sh
+  3. It prints a token and an address like http://127.0.0.1:8000
+  4. In the app, use that address.
+
+This drains battery and stops when Termux is closed. OPTION A is better.
+
+--- OPTION C: your own computer ----------------------------------
+
+If you have a computer that stays on:
+
+     tar -xzf dist/ai-business-operator.tar.gz
+     cd ai-business-operator
+     ./install.sh
+
+It prints an address and a token. Keep that computer on, and use its
+address in the app. If you want to reach it from outside your home, that
+needs extra setup (a tunnel or port forwarding) - see DEPLOYMENT.md.
+
+
+------------------------------------------------------------------
+6. INSTALLING THE APP ON YOUR PHONE
+------------------------------------------------------------------
+
+You need the file: dist/business-operator.apk
+
+  1. Get the file onto your phone. Easiest ways:
+       - open this repository on the phone and download the file, or
+       - email it to yourself, or
+       - send it to yourself on WhatsApp/Telegram, or
+       - connect the phone by USB and copy it across.
+
+  2. Tap the file. Android will say it cannot install apps from this
+     source. Tap "Settings" in that message, and allow your browser or
+     file manager to install apps. Go back and tap the file again.
+
+  3. Tap "Install". If Play Protect warns you, choose "Install anyway".
+     The warning appears because the app was not downloaded from the
+     Play Store. That is expected for a personal app.
+
+  4. Open it. It will ask for the server address.
+
+  5. Type the address from section 5 (for example
+     https://your-name.onrender.com) and tap Connect.
+
+  6. Sign in with the OPERATOR_TOKEN from section 5.
+
+That is it. The app now remembers the address, so you only do this once.
+
+
+------------------------------------------------------------------
+7. USING IT - THE FIVE SCREENS
+------------------------------------------------------------------
+
+--- HOME (the command centre) -------------------------------------
+
+This is where you start. There is a box at the top for your goal. Type
+what you want investigated, in normal language, and send it.
+
+Below the box you see the state of things:
+     RUNNING      working on it now
+     WAITING      needs something - often you
+     DONE         finished, report ready
+     FAILED       something went wrong (the reason is shown)
+
+--- PROJECTS -------------------------------------------------------
+
+Each goal becomes a project. Tap one to see:
+     - what you asked for
+     - the plan it made, step by step
+     - which steps are done and which are next
+     - the finished report, which you can read and download
+     - decisions and risks it noticed
+
+--- ACTIONS (things only you can do) -------------------------------
+
+This is your to-do list. Each item tells you:
+     - what needs doing
+     - why it matters
+     - the evidence behind it
+     - the exact next step, and any link or contact it found
+     - a draft message you can copy, if useful
+     - any cost or risk
+     - a button to mark it done
+
+The assistant keeps working on other things while it waits for you.
+It will not nag you about something you already completed.
+
+--- MEMORY ---------------------------------------------------------
+
+Everything is saved on the phone itself, as you go. That means:
+     - past projects open even with no internet
+     - nothing is lost if you close the app
+     - you can search your history
+
+There are buttons to export your data to a file and to load it back.
+Use them. See section 9.
+
+--- SETTINGS -------------------------------------------------------
+
+     - change the server address
+     - choose which AI provider is used
+     - set what the assistant is allowed to do
+     - see how much storage you are using
+     - export and restore your data
+     - sign out
+
+
+------------------------------------------------------------------
+8. PAUSE, RESUME, STOP, RETRY
+------------------------------------------------------------------
+
+On any running task you can:
+
+     PAUSE     stop it for now, keep everything so far
+     RESUME    carry on from where it stopped
+     CANCEL    abandon it
+     RETRY     try again after a failure
+
+If the server restarts mid-job, work resumes from the last saved point.
+Anything not yet saved is lost - this is stated plainly rather than
+hidden, because it is a real limitation.
+
+
+------------------------------------------------------------------
+9. YOUR DATA AND BACKUPS (IMPORTANT - PLEASE READ)
+------------------------------------------------------------------
+
+Your records live in the phone's browser storage. That storage is
+convenient but NOT a proper backup. Android can clear it if the phone
+runs low on space, or if you clear your browser data.
+
+So, once a week or after anything important:
+
+  1. Open MEMORY, tap EXPORT.
+  2. A file is saved to your phone.
+  3. Move that file somewhere safe - Google Drive, email it to yourself,
+     or copy it to a computer.
+
+To restore: open MEMORY, tap IMPORT, and choose that file.
+
+Be honest with yourself about this step. The export only exists once you
+have actually made it. The app will not claim a backup exists if none
+was created.
+
+
+------------------------------------------------------------------
+10. WHEN SOMETHING GOES WRONG
+------------------------------------------------------------------
+
+"Connecting..." forever, or the error screen
+    - Check the phone has internet.
+    - Check the server address in Settings is exactly right.
+    - If using a free host, it may be asleep. Wait a minute and tap
+      Try Again.
+    - Check the server is actually running.
+
+Asked to sign in again
+    - The session expired. Sign in with OPERATOR_TOKEN again.
+
+A task says FAILED
+    - Open the project and read the reason. Usually it is a temporary
+      network problem. Tap RETRY.
+
+The app opens but the page is blank
+    - The server is probably not running. Fix that first.
+
+It says no AI provider is available
+    - The free provider is busy. It retries by itself. If it stays
+      busy, the task is saved and you can retry later. It will not
+      invent an answer to hide the problem.
+
+
+------------------------------------------------------------------
+11. WHAT YOU DO AND DO NOT NEED TO PAY FOR
+------------------------------------------------------------------
+
+You do not need to pay for anything to use this.
+
+  - Hosting: free tiers exist (they sleep when idle).
+  - AI: it is set up to work without any paid key.
+  - The app: free.
+
+If you ever want better quality answers you can add your own paid AI key
+in Settings. That is optional, it is off by default, and it will never
+charge you without you turning it on deliberately.
+
+
+------------------------------------------------------------------
+12. UPDATING
+------------------------------------------------------------------
+
+The app on your phone is just a window onto the server, so most changes
+arrive by themselves when the server is updated.
+
+If a new APK is published here, install it over the old one. Your data
+stays put - the app does not wipe your records when it updates.
+
+To update the server: pull the latest code and restart it. On a free
+host, pushing to GitHub usually triggers the update automatically.
+
+
+------------------------------------------------------------------
+13. HONEST LIMITATIONS
+------------------------------------------------------------------
+
+Stated plainly, so nothing surprises you:
+
+  - The server must be running. The phone cannot do the work alone.
+  - Free hosting sleeps. The first tap of the day can be slow.
+  - Browser storage can be cleared by Android. Export regularly.
+  - The free AI provider is rate-limited. Busy periods happen.
+  - Work not yet saved is lost if the server dies mid-step.
+  - It researches and drafts. It does not trade, buy, or sign anything.
+  - It can be wrong. Check important numbers before acting on them.
+  - This is a personal tool. Do not share your token or the address
+    with people you would not trust with your business notes.
+
+
+------------------------------------------------------------------
+14. IF YOU ONLY REMEMBER FIVE THINGS
+------------------------------------------------------------------
+
+  1. Set up a server first, or the app has nothing to talk to.
+  2. Install the APK, enter the server address, sign in once.
+  3. Type a goal on the HOME screen in plain language.
+  4. Check the ACTIONS screen - that is where it needs you.
+  5. Export your data from MEMORY now and then.
+
+That is the whole system. Everything else is detail.

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Business Operator</string>
+    <string name="settings_title">Server address</string>
+    <string name="settings_hint">https://your-app.example.com</string>
+    <string name="settings_help">Enter the address of your AI Business Operator server. If you are running it on this same phone with Termux, use http://127.0.0.1:8000</string>
+    <string name="settings_save">Connect</string>
+    <string name="offline_title">Cannot reach the server</string>
+    <string name="offline_body">Check the address, make sure the server is running, and that this phone has internet.</string>
+    <string name="retry">Try again</string>
+    <string name="change_server">Change server address</string>
+</resources>

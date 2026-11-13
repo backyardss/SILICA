@@ -27,3 +27,7 @@ node_modules/
 operator-backup-*.json
 operator-backup-*.enc.json
 operator-server-export-*.json
+
+# android build output and signing key
+build/
+android/keystore.jks
