@@ -8,6 +8,7 @@ deterministic report is produced instead - the task is never left without output
 """
 from __future__ import annotations
 
+import re
 import time
 from typing import Any
 
@@ -202,29 +203,43 @@ async def compose_report(command: str, kind: str, events: list[dict[str, Any]],
         actions_block = "\n".join(
             f"- {a.get('title', '')}: {a.get('next_step', '')}" for a in human_actions)
     guaranteed = _guaranteed_sections(evidence, sources, calculations, human_actions or [])
+    model_note = "No model provider is configured."
     if gateway is not None:
-        try:
-            comp = await gateway.complete([
-                {"role": "system", "content": REPORT_SYSTEM},
-                {"role": "user", "content":
-                 f"Goal: {command}\nTask kind: {kind}\nToday: {time.strftime('%Y-%m-%d')}\n\n"
-                 f"SOURCES\n{source_list}\n\nEVIDENCE\n{evidence[:MAX_EVIDENCE_CHARS]}\n\n"
-                 + (f"DETERMINISTIC CALCULATIONS (these numbers are exact; use them verbatim "
-                    f"and never alter them)\n{calc_block}\n\n" if calc_block else "")
-                 + (f"HUMAN ACTIONS ALREADY QUEUED\n{actions_block}\n\n" if actions_block else "")
-                 + "Write the report now. Include a 'Risks' section and a 'Recommendation'. "
-                   "If evidence is thin, say so explicitly and reduce claims to what the "
-                   "evidence supports. Do not repeat the raw source list; it is appended."},
-            ], max_tokens=3000, temperature=0.25, retries=2)
-            if comp.text.strip():
-                body = _trim_incomplete_tail(comp.text.strip())
-                suffix = _drop_written_sections(guaranteed, body)
-                if not body.endswith("\n"):
-                    body += "\n"
-                return body + suffix, sources, f"model:{comp.provider}:{comp.model}"
-        except ModelError:
-            pass
-    return (_deterministic_report(command, kind, evidence, sources, calculations, human_actions),
+        prompt = [
+            {"role": "system", "content": REPORT_SYSTEM},
+            {"role": "user", "content":
+             f"Goal: {command}\nTask kind: {kind}\nToday: {time.strftime('%Y-%m-%d')}\n\n"
+             f"SOURCES\n{source_list}\n\nEVIDENCE\n{evidence[:MAX_EVIDENCE_CHARS]}\n\n"
+             + (f"DETERMINISTIC CALCULATIONS (these numbers are exact; use them verbatim "
+                f"and never alter them)\n{calc_block}\n\n" if calc_block else "")
+             + (f"HUMAN ACTIONS ALREADY QUEUED\n{actions_block}\n\n" if actions_block else "")
+             + "Write the report now. Include a 'Risks' section and a 'Recommendation'. "
+               "If evidence is thin, say so explicitly and reduce claims to what the "
+               "evidence supports. Do not repeat the raw source list; it is appended."},
+        ]
+        # The free keyless provider is intermittent: the same prompt sometimes
+        # succeeds and sometimes returns 400 "output_token_limit_exceeded" when the
+        # routed model spends its budget on reasoning. That is not a rate limit, so
+        # there is nothing to wait for; the gateway already handles rate limits.
+        # Vary the budget instead. A shorter report is better than none, and the
+        # final attempt reuses the original budget because the failure is variance,
+        # not a fixed ceiling.
+        for attempt_tokens in (3000, 2000, 3000):
+            try:
+                comp = await gateway.complete(prompt, max_tokens=attempt_tokens,
+                                              temperature=0.25, retries=2)
+                if comp.text.strip():
+                    body = _trim_incomplete_tail(comp.text.strip())
+                    suffix = _drop_written_sections(guaranteed, body)
+                    if not body.endswith("\n"):
+                        body += "\n"
+                    return body + suffix, sources, f"model:{comp.provider}:{comp.model}"
+            except ModelError as exc:
+                model_note = str(exc)[:300]
+                if "exhausted its output token" not in str(exc) and "output_token_limit" not in str(exc):
+                    break
+    return (_deterministic_report(command, kind, evidence, sources, calculations,
+                                 human_actions, model_note),
             sources, "deterministic")
 
 
@@ -255,16 +270,49 @@ def _trim_incomplete_tail(text: str) -> str:
     return text
 
 
+def _norm_heading(line: str) -> str:
+    """Normalise a markdown heading for duplicate detection.
+
+    A model may number its sections ("## 5. Calculation Steps") where the
+    guaranteed block uses "## Calculations". Compare on the significant words so
+    the guaranteed block is still dropped rather than repeated.
+    """
+    if not line.startswith("#"):
+        return ""
+    text = line.lstrip("#").strip().lower()
+    text = re.sub(r"^[0-9]+[.)]\s*", "", text)
+    words = [w for w in re.findall(r"[a-z]+", text)
+             if w not in {"and", "the", "of", "steps", "required", "collected", "limitations"}]
+    return " ".join(words)
+
+
+# Each guaranteed heading, and the model headings that make it redundant. The
+# bundled "Estimates and assumptions" section is only dropped when the model wrote
+# both, so covering one does not silently discard the other.
+_GUARANTEED_KEYS = {
+    "## Calculations": ("calculation",),
+    "## Estimates and assumptions": ("estimate", "assumption"),
+    "## Sources collected": ("source",),
+    "## Risks and limitations": ("risk",),
+    "## Human actions required": ("human action",),
+    "## Raw evidence": ("raw evidence",),
+}
+
+
 def _drop_written_sections(guaranteed: str, body: str) -> str:
     """Remove guaranteed blocks the model already wrote, to avoid duplication."""
-    body_lower = body.lower()
+    body_headings = {_norm_heading(l) for l in body.split("\n") if l.startswith("#")}
+    body_headings.discard("")
     kept: list[str] = []
     current: list[str] = []
     for line in guaranteed.split("\n"):
         if line in _SECTION_HEADINGS:
             if current:
                 kept.extend(current)
-            current = [] if line.lower() in body_lower else [line]
+            keys = _GUARANTEED_KEYS.get(line, ())
+            covered = bool(keys) and all(
+                any(h.startswith(k) or k in h for h in body_headings) for k in keys)
+            current = [] if covered else [line]
             continue
         current.append(line)
     if current:
@@ -327,21 +375,27 @@ def _fmt(obj: Any, limit: int = 600) -> str:
 def _deterministic_report(command: str, kind: str, evidence: str,
                           sources: list[dict[str, Any]],
                           calculations: list[dict[str, Any]] | None = None,
-                          human_actions: list[dict[str, Any]] | None = None) -> str:
+                          human_actions: list[dict[str, Any]] | None = None,
+                          model_note: str = "") -> str:
     calculations = calculations or []
     human_actions = human_actions or []
+    if model_note:
+        why = model_note.rstrip(".")
+    else:
+        why = "No model provider was reachable"
     lines = [
         "# Investigation report",
         "",
         f"**Goal:** {command}",
         f"**Task kind:** {kind}",
         f"**Generated:** {time.strftime('%Y-%m-%d %H:%M')} "
-        "(deterministic report — no model provider was reachable)",
+        f"(deterministic report — {why})",
         "",
         "> This report was assembled directly from collected evidence and deterministic "
-        "calculations because no model provider was available. Prose interpretation has "
-        "deliberately been omitted rather than invented. Every claim is limited to the "
-        "sources listed, and every number comes from a recorded calculation.",
+        "calculations because the interpretive model pass did not produce text. Prose "
+        "interpretation has deliberately been omitted rather than invented. Every claim "
+        "is limited to the sources listed, and every number comes from a recorded "
+        "calculation.",
         "",
         "## Verified facts",
         "",

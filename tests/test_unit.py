@@ -299,6 +299,71 @@ def test_search_results_filtered_for_relevance():
     assert _filter_relevant("zzzq", odd) == odd
 
 
+def test_report_retries_at_smaller_budget_on_token_exhaustion():
+    """The keyless provider rejects an over-large output budget for some inputs.
+
+    That error is not retryable at the same budget, so compose_report must try a
+    smaller one instead of dropping straight to a deterministic-only report. The
+    narrative is recovered and the guaranteed evidence sections are still appended.
+    """
+    from app.gateway import ModelError
+    from app.report import compose_report
+
+    class StubGateway:
+        def __init__(self):
+            self.budgets = []
+
+        async def complete(self, messages, max_tokens=2000, temperature=0.3, retries=3):
+            self.budgets.append(max_tokens)
+            if max_tokens == 3000:
+                raise ModelError(
+                    "provider 400: output_token_limit_exceeded: the model exhausted "
+                    "its output token limit before producing an answer",
+                    retryable=False)
+
+            class C:
+                text = "## Interpretation\nNarrative recovered at a smaller budget.\n"
+                provider = "stub"
+                model = "stub-model"
+            return C()
+
+    async def main():
+        gw = StubGateway()
+        md, sources, generator = await compose_report(
+            "goal", "business_investigation", [],
+            [{"title": "S", "url": "https://example.com/a"}], gw, [])
+        assert gw.budgets == [3000, 2000], gw.budgets
+        assert generator.startswith("model:")
+        assert "Narrative recovered" in md
+        assert "## Sources collected" in md, "evidence sections must still be appended"
+
+    asyncio.run(main())
+
+
+def test_written_section_dedup_handles_numbered_headings():
+    """A model may number its headings; the guaranteed block must not then repeat.
+
+    If it wrote both Estimates and Assumptions, the bundled guaranteed section is
+    dropped. If it wrote only one, the guaranteed section is kept, so the other is
+    not silently lost.
+    """
+    from app.report import _drop_written_sections
+
+    guaranteed = ("## Calculations\ncalc body\n\n## Estimates and assumptions\nest body\n\n"
+                  "## Sources collected\nsrc body\n")
+    numbered = ("## 5. Calculation Steps\nmodel calc\n\n## 3. Estimates\nmodel est\n\n"
+                "## 4. Assumptions\nmodel asm\n\n## 7. Sources\nmodel src\n")
+    out = _drop_written_sections(guaranteed, numbered)
+    assert "## Calculations" not in out
+    assert "## Estimates and assumptions" not in out
+    assert "## Sources collected" not in out
+
+    partial = "## 3. Estimates\nmodel est only\n"
+    out2 = _drop_written_sections(guaranteed, partial)
+    assert "## Estimates and assumptions" in out2, "partial coverage must not drop it"
+    assert "## Calculations" in out2
+
+
 def test_human_action_queue_roundtrip():
     _, store, _, _ = _fresh()
     p = store.create_project("P", "")
