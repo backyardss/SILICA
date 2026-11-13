@@ -37,8 +37,14 @@ INCLUDE=(
   serve.sh
 )
 
+# Archive under a single top-level directory so extraction never scatters files
+# into the current working directory.
+STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' EXIT
+mkdir -p "${STAGE}/${NAME}"
 tar --exclude='__pycache__' --exclude='*.pyc' --exclude='.pytest_cache' \
-    -czf "${OUT}" -C . "${INCLUDE[@]}"
+    -cf - -C . "${INCLUDE[@]}" | tar -xf - -C "${STAGE}/${NAME}"
+tar -czf "${OUT}" -C "$STAGE" "${NAME}"
 
 echo "Wrote ${OUT} ($(wc -c < "${OUT}") bytes)"
 echo "Install on the target machine:"
