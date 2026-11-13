@@ -17,8 +17,15 @@ from .research import (ToolFetchPage, ToolSearchWeb, ToolWikipedia,
                        ToolScholarly, ToolWorldBank)
 from .analysis import (ToolCalc, ToolTable, ToolCompare, ToolSupplierCost)
 from .development import ToolWriteFile, ToolReadFile, ToolRunTests, ToolBuildSite
+from .webapp import ToolBuildWebApp
 from .business import (ToolBusinessModel, ToolDraftCommunication, ToolInventoryTrack,
                         ToolRequestHumanAction)
+from .outbound import (ToolPublishSite, ToolSendEmail, ToolPurchaseOrder,
+                       ToolRegisterBusiness)
+from .connectors import (ToolPushToGithub, ToolDeployRender, ToolWordpressPublish,
+                         ToolConnectorStatus)
+from .marketing import (ToolResearchAds, ToolSocialInsights, ToolLaunchAdCampaign,
+                         ToolFindBuyers)
 
 _ALL: list[Tool] = [
     # research
@@ -27,9 +34,18 @@ _ALL: list[Tool] = [
     ToolCalc(), ToolTable(), ToolCompare(), ToolSupplierCost(),
     # development
     ToolWriteFile(), ToolReadFile(), ToolRunTests(), ToolBuildSite(),
+    ToolBuildWebApp(),
     # business operations
     ToolBusinessModel(), ToolDraftCommunication(), ToolInventoryTrack(),
     ToolRequestHumanAction(),
+    # outbound: these declare effects=True and are gated on operator approval
+    ToolPublishSite(), ToolSendEmail(), ToolPurchaseOrder(), ToolRegisterBusiness(),
+    # connectors: put the work live on real services (effects=True, gated)
+    ToolPushToGithub(), ToolDeployRender(), ToolWordpressPublish(),
+    ToolConnectorStatus(),
+    # marketing: find and reach buyers (campaigns are created paused)
+    ToolResearchAds(), ToolSocialInsights(), ToolFindBuyers(),
+    ToolLaunchAdCampaign(),
 ]
 
 
@@ -62,4 +78,5 @@ __all__ = [
     "ToolWriteFile", "ToolReadFile", "ToolRunTests", "ToolBuildSite",
     "ToolBusinessModel", "ToolDraftCommunication", "ToolInventoryTrack",
     "ToolRequestHumanAction",
+    "ToolPublishSite", "ToolSendEmail", "ToolPurchaseOrder", "ToolRegisterBusiness",
 ]

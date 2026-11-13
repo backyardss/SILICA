@@ -128,11 +128,14 @@
 
     <!-- ============ HUMAN-ACTION QUEUE ============ -->
     <section id="view-actions" class="view" style="display:none">
+      <div id="approvals-body"></div>
       <div class="card">
         <h2>Human-action queue</h2>
         <p id="actions-summary" class="muted small"></p>
-        <p class="muted small">Only the work the agent cannot safely finish alone. It keeps going on
-          independent tasks while these wait for you.</p>
+        <p class="muted small">Things the agent won't do without you: confirming supplier quotes,
+          supplying a credential, or deciding how to spend. It keeps working on independent tasks
+          while these wait. Consequential actions it <em>can</em> perform — publishing, sending,
+          ordering, registering — appear above for your approval first.</p>
       </div>
       <div id="actions-body"></div>
     </section>

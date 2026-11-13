@@ -40,6 +40,53 @@ The agent then:
 The agent is allowed to conclude that an idea is **weak**. It is explicitly instructed not to
 assume every business should be started.
 
+### It can also launch, not just advise
+
+Ask it to build and it does the whole job rather than handing you files:
+
+> Build me a website for selling linen shirts.
+
+1. Researches what sells, the search terms buyers use, and where those buyers gather.
+2. Builds a **real dynamic web application** — FastAPI + SQLite with a product catalogue,
+   working search, product pages, a contact form that stores messages, `sitemap.xml`,
+   `robots.txt` and schema.org structured data. Not a static HTML mock-up.
+3. **Pushes it to a GitHub repository** it creates for you.
+4. **Deploys it live on Render** and returns the working URL.
+5. Researches competitor ads and the audiences to target, and can build an ad campaign
+   (always created *paused* — nothing spends until you activate it).
+6. Records whatever it could not do, and why, as a human-action item naming the exact credential
+   to add.
+
+If a service has no credential yet, the step is marked **waiting on you**, not failed. The site is
+already built and the rest of the task still completes. Add the credential and approve the step
+again and it runs for real.
+
+---
+
+## Connect-and-launch tools
+
+These are what separate "here is a folder" from "it is live". Each one is off until you enable it,
+and even then each individual action pauses for your approval.
+
+| Tool | What it really does | Needs |
+|---|---|---|
+| `build_web_app` | Writes a runnable FastAPI + SQLite app | — |
+| `push_to_github` | Commits a folder to GitHub, creating the repo if needed | `GITHUB_TOKEN` (repo scope) |
+| `deploy_render` | Creates a Render web service and waits for the live URL | `RENDER_API_KEY` |
+| `publish_site` | Publishes a static site to Netlify | `NETLIFY_AUTH_TOKEN` |
+| `wordpress_publish` | Creates a post/page on an existing WordPress site | `WORDPRESS_URL`, `WORDPRESS_USER`, `WORDPRESS_APP_PASSWORD` |
+| `find_buyers` | Works out where buyers gather, from real search evidence | — |
+| `research_ads` | Finds competitors' live ads in the Meta Ad Library | `META_ACCESS_TOKEN` |
+| `social_insights` | Public follower/media counts for an Instagram account | `IG_USER_ID`, `META_ACCESS_TOKEN` |
+| `launch_ad_campaign` | Builds a Meta campaign, **always paused** | `META_ACCESS_TOKEN`, `META_AD_ACCOUNT_ID`, `META_PAGE_ID` |
+| `connector_status` | Reports which services are connected (read-only) | — |
+
+Nothing here can spend money. `launch_ad_campaign` creates everything in the *paused* state, so a
+budget is only consumed when you deliberately activate the campaign in Ads Manager.
+
+Settings → **Connected services** shows at a glance what is wired up and how to obtain each
+credential.
+
 ---
 
 ## Quick start (local)
@@ -201,7 +248,9 @@ OPERATOR_TOKEN=<token> python3 tests/acceptance.py https://your-deployment --ski
 The unit suite covers: calculator injection safety, landed-cost and margin arithmetic, plan
 validation against the tool allow-list, path-traversal blocking, the sync outbox and cursor,
 idempotent acknowledgement, pause/resume/cancel/retry, completed-step skipping after a restart,
-the approval gate for effectful tools, the human-action queue, and optional-dependency tolerance.
+the approval gate for effectful tools, the human-action queue, optional-dependency tolerance,
+command classification into the right plan template, the build→push→deploy ordering requirement,
+and the rule that a blocked (credential-missing) step is not a task failure. 41 tests.
 
 The acceptance suite covers authentication, command-to-result with real evidence, the sync
 protocol, background execution, checkpoint recovery, provider failure, export, secret-leak
@@ -237,9 +286,12 @@ All settings are environment variables; see [`.env.example`](.env.example). The 
   output is never executed directly. File writes are confined to the project workspace.
 - **Retrieved web content is untrusted data.** It is stored and quoted as data and can never
   change system instructions, permissions or security controls.
-- Consequential actions (spending, purchasing, signing, sending, publishing, deleting, changing
-  security, legal or financial commitments) require your explicit approval. The agent prepares a
-  preview only. There is a global pause and per-task cancel.
+- **Consequential actions need your permission — but the agent can perform them.** Publishing a
+  site, sending email, preparing a purchase order, and assembling a registration filing are
+  implemented tools. They are switched off until you enable them in Settings, and each individual
+  action pauses for your approval. Once you approve, the agent does the work for real. It will not
+  spend money on its own: `purchase_order` produces a reviewed order document and never moves funds.
+  There is a global pause and per-task cancel.
 
 ---
 

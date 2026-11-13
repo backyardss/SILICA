@@ -30,7 +30,8 @@ class CommandCreate(BaseModel):
     command: str = Field(min_length=1, max_length=8000)
     project_id: str | None = None
     project_name: str | None = Field(default=None, max_length=200)
-    kind: Literal["general", "business_investigation", "research", "development", "marketing"] = "general"
+    kind: Literal["general", "business_investigation", "research", "development",
+                 "marketing", "web_build"] = "general"
     priority: int = Field(default=5, ge=1, le=9)
     client_task_id: str | None = Field(default=None, max_length=80)
 

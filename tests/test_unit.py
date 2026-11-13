@@ -433,10 +433,51 @@ def test_approval_gate_blocks_effectful_tool():
     task = store.get_task(t["id"])
     assert task["state"] == "waiting_approval"
     step = store.list_steps(t["id"])[0]
-    assert step["status"] == "failed" and "approval" in (step["error"] or "")
-    # approving lets it proceed
-    assert orch.approve(t["id"])["ok"]
-    assert store.get_task(t["id"])["state"] == "running"
+    # The step is held, not failed: approval is a state the operator resolves, and a
+    # failed step would be wrong because nothing was attempted yet.
+    assert step["status"] == "pending"
+    assert step["approval_status"] == "required"
+    assert step["approval"]["ready"] is True
+    # Rejecting skips it without running.
+    assert orch.reject(t["id"], "no")["ok"]
+    assert store.list_steps(t["id"])[0]["status"] == "skipped"
+    assert store.list_steps(t["id"])[0]["approval_status"] == "rejected"
+
+
+def test_approval_granted_lets_effectful_tool_run():
+    """With approval the effectful tool actually runs - the gate is consent, not refusal."""
+    s, store, reg, gw = _fresh()
+
+    class EffectTool(reg.get("write_file").__class__):
+        name = "effect_tool"
+        description = "pretend irreversible"
+        effects = True
+        default_enabled = True
+        input_schema = {"type": "object", "properties": {}, "required": []}
+
+        async def run(self, args, ctx):
+            from app.tools.base import ToolResult
+            return ToolResult(ok=True, output="RAN")
+
+    reg._tools["effect_tool"] = EffectTool()
+    orch = Orchestrator(s, store, reg, gw)
+    p = store.create_project("P", "")
+    t = orch.submit(p["id"], "cmd")
+    store.create_steps(t["id"], [{"title": "danger", "tool": "effect_tool", "args": {},
+                                  "depends_on": []}])
+    store.set_task_state(t["id"], "running")
+
+    async def _flow():
+        await orch.run_task(t["id"])
+        assert store.get_task(t["id"])["state"] == "waiting_approval"
+        assert orch.approve(t["id"])["ok"]
+        await orch.run_task(t["id"])
+
+    asyncio.run(_flow())
+    step = store.list_steps(t["id"])[0]
+    assert step["status"] == "done"
+    assert step["approval_status"] == "granted"
+    assert step["output"]["output"] == "RAN"
 
 
 def test_export_shape():
@@ -467,3 +508,343 @@ def _run_all():
 
 if __name__ == "__main__":
     sys.exit(1 if _run_all() else 0)
+
+
+# ---- outbound (consequential) tools -------------------------------------
+
+def _ctx(tmpdir):
+    return ToolContext("p", "t", "s", str(tmpdir), None, workspace=str(tmpdir))
+
+
+def test_purchase_order_computes_and_blocks_over_budget():
+    from app.tools.outbound import ToolPurchaseOrder
+    tool = ToolPurchaseOrder()
+    tmp = __import__("pathlib").Path(tempfile.mkdtemp(prefix="po_test_"))
+
+    ok = asyncio.run(tool.execute(
+        {"supplier": "Acme", "items": [{"description": "tee", "quantity": 100, "unit_cost": 3.5}],
+         "shipping": 40, "budget_ceiling": 500}, _ctx(tmp)))
+    assert ok.ok
+    assert ok.output["subtotal"] == 350.0
+    assert ok.output["total"] == 390.0
+    assert ok.output["within_budget"] is True
+
+    over = asyncio.run(tool.execute(
+        {"supplier": "Acme", "items": [{"description": "tee", "quantity": 100, "unit_cost": 9.0}],
+         "budget_ceiling": 500}, _ctx(tmp)))
+    assert not over.ok and "exceeds the budget" in over.error
+
+
+def test_send_email_without_smtp_saves_draft_and_reports_honestly():
+    """No SMTP configured must not look like a sent email."""
+    from app.tools.outbound import ToolSendEmail
+    for k in ("SMTP_HOST", "SMTP_USER", "SMTP_PASSWORD"):
+        os.environ.pop(k, None)
+    tmp = __import__("pathlib").Path(tempfile.mkdtemp(prefix="em_test_"))
+    r = asyncio.run(ToolSendEmail().execute(
+        {"to": "a@b.com", "subject": "Hi", "body": "Hello"}, _ctx(tmp)))
+    assert not r.ok
+    assert "SMTP_HOST" in (r.output or {}).get("missing_credentials", [])
+    assert r.output["sent"] is False
+    assert __import__("pathlib").Path(r.output["saved_to"]).is_file()
+
+
+def test_send_email_rejects_bad_recipient():
+    from app.tools.outbound import ToolSendEmail
+    tmp = __import__("pathlib").Path(tempfile.mkdtemp(prefix="em2_test_"))
+    r = asyncio.run(ToolSendEmail().execute(
+        {"to": "not-an-address", "subject": "s", "body": "b"}, _ctx(tmp)))
+    assert not r.ok and "recipient" in r.error
+
+
+def test_register_business_uses_official_registry_only():
+    from app.tools.outbound import ToolRegisterBusiness
+    tmp = __import__("pathlib").Path(tempfile.mkdtemp(prefix="reg_test_"))
+    r = asyncio.run(ToolRegisterBusiness().execute(
+        {"legal_name": "Test Ltd", "jurisdiction": "United Kingdom"}, _ctx(tmp)))
+    assert r.ok
+    assert r.output["registry"] == "Companies House"
+    assert "gov.uk" in r.output["registry_url"]
+    assert "not submitted" in r.output["status"].lower()
+
+
+def test_publish_site_rejects_path_escape():
+    from app.tools.outbound import ToolPublishSite
+    tmp = __import__("pathlib").Path(tempfile.mkdtemp(prefix="pub_test_"))
+    r = asyncio.run(ToolPublishSite().execute(
+        {"site_dir": "../../etc", "site_name": "x"}, _ctx(tmp)))
+    assert not r.ok and "escapes" in r.error
+
+
+def test_publish_site_builds_bundle_without_token():
+    from app.tools.outbound import ToolPublishSite
+    tmp = __import__("pathlib").Path(tempfile.mkdtemp(prefix="pub2_test_"))
+    site = tmp / "site"
+    site.mkdir()
+    (site / "index.html").write_text("<h1>hi</h1>")
+    os.environ.pop("NETLIFY_AUTH_TOKEN", None)
+    r = asyncio.run(ToolPublishSite().execute(
+        {"site_dir": "site", "site_name": "my-site"}, _ctx(tmp)))
+    assert not r.ok
+    assert (r.output or {})["published"] is False
+    assert "NETLIFY_AUTH_TOKEN" in r.output["missing_credential"]
+    assert __import__("pathlib").Path(r.output["bundle"]).is_file()
+
+
+# ---- connectors: connect the work to real services ----------------------
+
+def _cctx(store, project_id, tmpdir):
+    return ToolContext(project_id, "t", "s", str(tmpdir), None,
+                       store=store, workspace=str(tmpdir))
+
+
+def test_connector_status_lists_every_service_and_credential():
+    from app.tools.connectors import ToolConnectorStatus
+    _, store, _, _ = _fresh()
+    p = store.create_project("C", "")
+    tmp = __import__("pathlib").Path(tempfile.mkdtemp(prefix="cs_test_"))
+    for k in ("GITHUB_TOKEN", "RENDER_API_KEY", "NETLIFY_AUTH_TOKEN"):
+        os.environ.pop(k, None)
+    r = asyncio.run(ToolConnectorStatus().execute({}, _cctx(store, p["id"], tmp)))
+    assert r.ok
+    names = {c["service"] for c in r.output["connectors"]}
+    assert {"github", "render", "wordpress", "meta_ads", "instagram"} <= names
+    assert r.output["connected"] == []
+
+
+def test_push_to_github_refuses_secret_files_before_anything_else():
+    """A .env in the tree must be refused even with no token configured."""
+    from app.tools.connectors import ToolPushToGithub
+    _, store, _, _ = _fresh()
+    p = store.create_project("C", "")
+    tmp = __import__("pathlib").Path(tempfile.mkdtemp(prefix="gh_test_"))
+    (tmp / "site").mkdir()
+    (tmp / "site" / "index.html").write_text("<h1>x</h1>")
+    (tmp / "site" / ".env").write_text("GITHUB_TOKEN=leak")
+    os.environ.pop("GITHUB_TOKEN", None)
+    r = asyncio.run(ToolPushToGithub().execute(
+        {"source_dir": "site", "repo_name": "demo"}, _cctx(store, p["id"], tmp)))
+    assert not r.ok and "secret" in r.error.lower()
+
+
+def test_push_to_github_without_token_records_one_human_action():
+    from app.tools.connectors import ToolPushToGithub
+    _, store, _, _ = _fresh()
+    p = store.create_project("C", "")
+    tmp = __import__("pathlib").Path(tempfile.mkdtemp(prefix="gh2_test_"))
+    (tmp / "site").mkdir()
+    (tmp / "site" / "index.html").write_text("<h1>x</h1>")
+    os.environ.pop("GITHUB_TOKEN", None)
+    for _ in range(3):
+        r = asyncio.run(ToolPushToGithub().execute(
+            {"source_dir": "site", "repo_name": "demo"}, _cctx(store, p["id"], tmp)))
+    assert not r.ok
+    assert r.output["missing_credential"] == "GITHUB_TOKEN"
+    actions = store.list_human_actions(project_id=p["id"])
+    assert len(actions) == 1, "the same missing credential must not queue up copies"
+    assert "GITHUB_TOKEN" in actions[0]["title"]
+
+
+def test_deploy_render_without_key_says_so():
+    from app.tools.connectors import ToolDeployRender
+    _, store, _, _ = _fresh()
+    p = store.create_project("C", "")
+    tmp = __import__("pathlib").Path(tempfile.mkdtemp(prefix="rd_test_"))
+    os.environ.pop("RENDER_API_KEY", None)
+    r = asyncio.run(ToolDeployRender().execute(
+        {"repo": "me/app", "name": "x"}, _cctx(store, p["id"], tmp)))
+    assert not r.ok and r.output["missing_credential"] == "RENDER_API_KEY"
+    assert "750" in r.error or "RENDER_API_KEY" in r.error
+
+
+def test_wordpress_publish_without_creds_says_so():
+    from app.tools.connectors import ToolWordpressPublish
+    _, store, _, _ = _fresh()
+    p = store.create_project("C", "")
+    tmp = __import__("pathlib").Path(tempfile.mkdtemp(prefix="wp_test_"))
+    for k in ("WORDPRESS_URL", "WORDPRESS_USER", "WORDPRESS_APP_PASSWORD"):
+        os.environ.pop(k, None)
+    r = asyncio.run(ToolWordpressPublish().execute(
+        {"title": "t", "content": "c"}, _cctx(store, p["id"], tmp)))
+    assert not r.ok and r.output["missing_credential"] == "WORDPRESS_APP_PASSWORD"
+
+
+# ---- marketing: find and reach buyers ------------------------------------
+
+def test_launch_ad_campaign_refuses_without_budget():
+    from app.tools.marketing import ToolLaunchAdCampaign
+    _, store, _, _ = _fresh()
+    p = store.create_project("M", "")
+    tmp = __import__("pathlib").Path(tempfile.mkdtemp(prefix="ad_test_"))
+    os.environ["META_ACCESS_TOKEN"] = "x"
+    os.environ["META_AD_ACCOUNT_ID"] = "act_1"
+    os.environ["META_PAGE_ID"] = "1"
+    try:
+        r = asyncio.run(ToolLaunchAdCampaign().execute(
+            {"name": "c", "daily_budget": 0.5, "destination_url": "https://e.com"},
+            _cctx(store, p["id"], tmp)))
+        assert not r.ok and "1.00" in r.error
+    finally:
+        for k in ("META_ACCESS_TOKEN", "META_AD_ACCOUNT_ID", "META_PAGE_ID"):
+            os.environ.pop(k, None)
+
+
+def test_launch_ad_campaign_without_creds_says_so():
+    from app.tools.marketing import ToolLaunchAdCampaign
+    _, store, _, _ = _fresh()
+    p = store.create_project("M", "")
+    tmp = __import__("pathlib").Path(tempfile.mkdtemp(prefix="ad2_test_"))
+    for k in ("META_ACCESS_TOKEN", "META_AD_ACCOUNT_ID", "META_PAGE_ID"):
+        os.environ.pop(k, None)
+    r = asyncio.run(ToolLaunchAdCampaign().execute(
+        {"name": "c", "daily_budget": 5, "destination_url": "https://e.com"},
+        _cctx(store, p["id"], tmp)))
+    assert not r.ok and r.output["missing_credential"] == "META_ACCESS_TOKEN"
+
+
+def test_research_ads_without_token_does_not_fabricate_ads():
+    """The Ad Library now needs a token; the tool must report the gap, not invent ads."""
+    from app.tools.marketing import ToolResearchAds
+    _, store, _, _ = _fresh()
+    p = store.create_project("M", "")
+    tmp = __import__("pathlib").Path(tempfile.mkdtemp(prefix="ads_test_"))
+    os.environ.pop("META_ACCESS_TOKEN", None)
+    r = asyncio.run(ToolResearchAds().execute(
+        {"query": "linen shirt", "countries": ["GB"]}, _cctx(store, p["id"], tmp)))
+    assert not r.ok
+    assert r.output["ads"] == []
+    assert any("Meta" in a["title"] for a in store.list_human_actions(project_id=p["id"]))
+
+
+def test_all_new_tools_declare_their_contract():
+    """Every consequential tool must be effects=True, default-off, and declare credentials."""
+    reg = Registry()
+    for name in ("push_to_github", "deploy_render", "wordpress_publish",
+                 "launch_ad_campaign"):
+        t = reg.get(name)
+        assert t is not None, f"{name} is not registered"
+        assert t.effects is True, f"{name} must be gated on approval"
+        assert t.default_enabled is False, f"{name} must be off by default"
+        assert t.timeout > 0
+    assert reg.get("connector_status").effects is False
+    assert reg.get("find_buyers").effects is False
+
+
+# ---- dynamic web app generator -------------------------------------------
+
+def test_build_web_app_generates_a_real_dynamic_app():
+    """The generated app must be a database-backed FastAPI app, not static HTML."""
+    from app.tools.webapp import ToolBuildWebApp
+    _, store, _, _ = _fresh()
+    p = store.create_project("S", "")
+    tmp = __import__("pathlib").Path(tempfile.mkdtemp(prefix="web_test_"))
+    r = asyncio.run(ToolBuildWebApp().execute({
+        "title": "Nord Linen", "description": "Linen shirts.",
+        "currency": "GBP", "free_shipping_over": 60,
+        "products": [{"name": "Coastal Shirt", "description": "Soft linen.", "price": 59.0,
+                      "tags": ["linen"]}]}, _cctx(store, p["id"], tmp)))
+    assert r.ok, r.error
+    app = tmp / "webapp"
+    main = (app / "app" / "main.py").read_text()
+    # Dynamic, not static: a database, a query, a form handler and SEO endpoints.
+    assert "sqlite3" in main
+    assert "CREATE TABLE IF NOT EXISTS products" in main
+    assert "SELECT * FROM products WHERE name LIKE" in main
+    assert '@app.post("/contact")' in main
+    assert '@app.get("/sitemap.xml")' in main
+    assert "schema.org" in (app / "templates" / "product.html").read_text()
+    # It must actually be valid Python.
+    import ast
+    ast.parse(main)
+    assert (app / "requirements.txt").is_file()
+    assert (app / "render.yaml").is_file()
+    assert r.output["dynamic"] is True
+    assert r.output["products"] == 1
+
+
+def test_build_web_app_rejects_empty_and_bad_input():
+    from app.tools.webapp import ToolBuildWebApp
+    _, store, _, _ = _fresh()
+    p = store.create_project("S", "")
+    tmp = __import__("pathlib").Path(tempfile.mkdtemp(prefix="web2_test_"))
+    r = asyncio.run(ToolBuildWebApp().execute({"title": "x", "products": []},
+                                              _cctx(store, p["id"], tmp)))
+    assert not r.ok and "product" in r.error
+    r = asyncio.run(ToolBuildWebApp().execute(
+        {"title": "x", "products": [{"name": "a", "price": "not-a-number"}]},
+        _cctx(store, p["id"], tmp)))
+    assert not r.ok and "number" in r.error
+
+
+# ---- connect-and-launch: planner, blocked status, connectors endpoint ----
+
+def test_classify_command_picks_the_right_template():
+    from app.planner import classify_command
+    assert classify_command("Build me a website for selling linen shirts") == "web_build"
+    assert classify_command("Design an online store for candles") == "web_build"
+    assert classify_command(
+        "Investigate whether starting a small clothing business is worthwhile"
+    ) == "business_investigation"
+    # Anything ambiguous stays general so the model can plan it.
+    assert classify_command("Compare two suppliers") == "general"
+
+
+def test_web_build_plan_orders_build_before_deploy():
+    """A service cannot deploy before its repository exists; order is correctness."""
+    from app.planner import web_build_plan
+    plan = web_build_plan("build a linen store", "linen store")
+    tools = [s["tool"] for s in plan]
+    build_i = tools.index("build_web_app")
+    push_i = tools.index("push_to_github")
+    deploy_i = tools.index("deploy_render")
+    assert build_i < push_i < deploy_i
+    # The launch steps are optional: a missing credential holds them, not the task.
+    assert plan[push_i].get("optional") is True
+    assert plan[deploy_i].get("optional") is True
+    assert not plan[build_i].get("optional")
+
+
+def test_blocked_step_is_not_a_failure():
+    """A step waiting on a credential must not fail the task or block dependents."""
+    from app.tools.base import Tool, ToolContext, ToolResult
+    from app.gateway import ModelGateway
+    from app.orchestrator import Orchestrator
+
+    class NeedsCreds(Tool):
+        name = "needs_creds"
+        description = "reports a missing credential"
+        input_schema = {"type": "object", "properties": {}}
+        effects = True
+        default_enabled = False
+        timeout = 5
+
+        async def run(self, args, ctx):
+            return ToolResult(ok=False, error="needs SOME_TOKEN",
+                              output={"done": False, "missing_credential": "SOME_TOKEN"},
+                              summary="needs_creds: SOME_TOKEN not configured")
+
+    s, store, _, gw = _fresh()
+    reg = Registry()
+    reg._tools["needs_creds"] = NeedsCreds()
+    db_perms = {t.name: True for t in reg.all()}
+    store.db.set_setting("tool_permissions", db_perms)
+    orch = Orchestrator(s, store, reg, gw)
+    p = store.create_project("P", "")
+    t = orch.submit(p["id"], "cmd")
+    store.create_steps(t["id"], [{"title": "need", "tool": "needs_creds", "args": {},
+                                  "depends_on": [], "optional": False}])
+    store.set_task_state(t["id"], "running")
+
+    async def _flow():
+        await orch.run_task(t["id"])
+        assert orch.approve(t["id"])["ok"]   # approve the effectful gate
+        await orch.run_task(t["id"])
+
+    asyncio.run(_flow())
+    step = store.list_steps(t["id"])[0]
+    assert step["status"] == "blocked", step["status"]
+    assert not store.required_step_failed(t["id"])
+    assert store.all_steps_terminal(t["id"])
+    task = store.get_task(t["id"])
+    assert task["state"] == "completed"
+    assert "waiting on you" in task["result_summary"]

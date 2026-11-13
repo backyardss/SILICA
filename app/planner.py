@@ -14,6 +14,8 @@ tool registry with validated arguments.
 """
 from __future__ import annotations
 
+import re
+
 import json
 from typing import Any
 
@@ -35,6 +37,10 @@ Rules:
 - Never invent data. Research steps must use search/fetch tools to obtain real sources.
 - Use `calc`/`business_model` for all arithmetic; never state numbers you did not compute.
 - Do not include steps that spend money, publish, send messages, or sign anything.
+  UNLESS the operator's command explicitly asks for that action. A step using a
+  tool marked `effects: True` is allowed when the command requests it; the system
+  pauses for the operator's approval before it runs, so proposing it is safe. Never
+  propose such a step on your own initiative when the command does not ask for it.
 - The final step should write a report with `write_file`.
 """
 
@@ -122,7 +128,8 @@ def business_investigation_plan(command: str, subject: str) -> list[dict[str, An
                             "confirm real unit prices, minimum order quantity, lead time and "
                             "shipping cost to your market.",
              "why": "The cost model uses assumed figures. Real quotes are required before any "
-                    "spending decision, and the agent cannot obtain binding quotes without you.",
+                    "spending decision, and the agent will not obtain binding quotes or commit "
+                    "to an order without you.",
              "evidence": "See the 'Suppliers and minimum order quantities' search results and the "
                          "supplier_cost calculation in this project.",
              "next_step": "Review the supplier sources, send the prepared draft, and record the "
@@ -282,6 +289,10 @@ def build_plan(command: str, kind: str, registry: Registry, permissions: dict[st
         subject = _subject(command)
         raw = business_investigation_plan(command, subject)
         source = "template"
+    elif kind == "web_build":
+        subject = _subject(command)
+        raw = web_build_plan(command, subject)
+        source = "template"
     else:
         raw = general_fallback_plan(command)
         source = "fallback_no_model"
@@ -305,8 +316,90 @@ def build_plan(command: str, kind: str, registry: Registry, permissions: dict[st
     return filtered[:max_steps], source
 
 
+def web_build_plan(command: str, subject: str) -> list[dict[str, Any]]:
+    """Build, launch and market a real website.
+
+    The order matters: research what actually sells and how it ranks, then build a
+    dynamic app, then put it live, then find buyers. The build step is not
+    optional; the launch steps are marked optional so a missing credential holds
+    the launch rather than failing the whole task.
+    """
+    return [
+        {"title": f"Research what sells and how it ranks for {subject}",
+         "tool": "search_web",
+         "args": {"query": f"{subject} trending products best sellers 2026"},
+         "optional": True, "depends_on": [], "criteria": "Recent sources on what sells."},
+        {"title": "Research the search terms buyers use",
+         "tool": "search_web",
+         "args": {"query": f"{subject} high search volume keywords SEO guide"},
+         "optional": True, "depends_on": [], "criteria": "Sources naming buyer search terms."},
+        {"title": "Research the dynamic techniques that convert and rank",
+         "tool": "search_web",
+         "args": {"query": f"{subject} ecommerce conversion rate optimisation case study"},
+         "optional": True, "depends_on": [],
+         "criteria": "Evidence on layout, speed and structured data that improve conversion."},
+        {"title": "Find where the buyers are",
+         "tool": "find_buyers",
+         "args": {"product": subject},
+         "optional": True, "depends_on": [],
+         "criteria": "A buyer-channel plan grounded in sources."},
+        {"title": "Research competitor advertising",
+         "tool": "research_ads",
+         "args": {"query": subject, "countries": ["US", "GB"]},
+         "optional": True, "depends_on": [],
+         "criteria": "Live competitor ads, or a recorded gap if Meta access is absent."},
+        {"title": "Check which services are connected",
+         "tool": "connector_status",
+         "args": {}, "optional": True, "depends_on": [],
+         "criteria": "A list of connected and missing services."},
+        {"title": "Build the dynamic website",
+         "tool": "build_web_app",
+         "args": {
+             "title": subject,
+             "description": f"{subject} — browse the range, search the catalogue and ask us anything.",
+             "products": [
+                 {"name": f"{subject} — standard", "description": "Placeholder; replace with a "
+                  "researched product and its real price.", "price": 0.0, "tags": [subject]},
+             ],
+         },
+         "depends_on": [0], "criteria": "A runnable FastAPI + SQLite app is written."},
+        {"title": "Push the site to GitHub",
+         "tool": "push_to_github",
+         "args": {"source_dir": "webapp", "repo_name": "{{SLUG}}", "private": True},
+         "optional": True, "depends_on": [6],
+         "criteria": "Repository contains the site, or a credential action is queued."},
+        {"title": "Deploy the site live",
+         "tool": "deploy_render",
+         "args": {"repo": "{{SLUG}}", "name": "{{SLUG}}", "runtime": "python"},
+         "optional": True, "depends_on": [7],
+         "criteria": "A live URL is returned, or a credential action is queued."},
+        {"title": "Write the launch report",
+         "tool": "write_file",
+         "args": {"path": "report.md", "content": "{{REPORT}}"},
+         "depends_on": [6], "criteria": "A sourced report is written."},
+    ]
+
+
+def classify_command(command: str) -> str:
+    """Pick the plan template from the wording, so the operator does not have to.
+
+    Deliberately conservative: it only chooses `web_build` or
+    `business_investigation` when the words are unambiguous, and returns
+    "general" otherwise (which lets the model plan, or the generic fallback).
+    """
+    text = command.lower()
+    build_words = ("build", "create", "make", "design", "develop", "launch", "set up", "deploy")
+    web_words = ("website", "web site", "web app", "webapp", "store", "storefront",
+                 "shop", "ecommerce", "e-commerce", "landing page", "online store")
+    if any(w in text for w in build_words) and any(w in text for w in web_words):
+        return "web_build"
+    if re.search(r"whether\s+.*\b(is|would be)\s+worth", text) or (
+            "investigate" in text and "business" in text):
+        return "business_investigation"
+    return "general"
+
+
 def _subject(command: str) -> str:
-    """Extract a short subject from the command for use in search queries."""
     import re
     text = command.strip()
     patterns = [

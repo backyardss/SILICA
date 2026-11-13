@@ -63,6 +63,9 @@ class ProviderSpec:
     # empty content and finish_reason "length". Asking for low effort keeps them
     # inside the budget; see _call_once.
     reasoning: bool = False
+    # Higher wins. The order providers are tried in is decided by this, so a
+    # stronger free model is used first and a weaker one only as a fallback.
+    quality: int = 50
 
 
 # Reasoning models that must be asked to think briefly, or they return nothing.
@@ -109,33 +112,41 @@ class ModelGateway:
     def providers(self) -> list[ProviderSpec]:
         s = self.settings
         specs: list[ProviderSpec] = []
+        # Quality ranks are the free-tier capability of each model as published by
+        # its provider: a 120B open model on Groq's free tier writes better reports
+        # than a 20B keyless model, so it is tried first. A key the operator adds
+        # outranks everything because a paid model is presumed strongest.
         pool: dict[str, ProviderSpec] = {
+            "openai": ProviderSpec(
+                "openai", s.openai_base_url.rstrip("/"), s.openai_model, s.openai_api_key,
+                quality=100),
+            "gemini": ProviderSpec(
+                "gemini", "https://generativelanguage.googleapis.com/v1beta/openai",
+                s.gemini_model, s.gemini_api_key, quality=90),
+            "groq": ProviderSpec(
+                "groq", "https://api.groq.com/openai/v1", s.groq_model, s.groq_api_key,
+                reasoning=True, quality=80),
+            "openrouter": ProviderSpec(
+                "openrouter", "https://openrouter.ai/api/v1", s.openrouter_model,
+                s.openrouter_api_key, quality=70),
             "pollinations": ProviderSpec(
                 "pollinations", "https://text.pollinations.ai/openai", "openai-fast",
                 api_key=s.pollinations_token, keyless=not s.pollinations_token,
-                reasoning=True),
-            "groq": ProviderSpec(
-                "groq", "https://api.groq.com/openai/v1", s.groq_model, s.groq_api_key),
-            "gemini": ProviderSpec(
-                "gemini", "https://generativelanguage.googleapis.com/v1beta/openai",
-                s.gemini_model, s.gemini_api_key),
-            "openrouter": ProviderSpec(
-                "openrouter", "https://openrouter.ai/api/v1", s.openrouter_model,
-                s.openrouter_api_key),
-            "openai": ProviderSpec(
-                "openai", s.openai_base_url.rstrip("/"), s.openai_model, s.openai_api_key),
+                reasoning=True, quality=20),
         }
-        default = (s.default_provider or "pollinations").lower()
+        default = (s.default_provider or "").strip().lower()
         if s.offline_mode:
             return []
-        if default in pool:
-            specs.append(pool[default])
-        for name, spec in pool.items():
-            if name == default:
-                continue
-            if spec.keyless or spec.api_key:
-                specs.append(spec)
-        return [p for p in specs if p.keyless or p.api_key]
+        # Only providers that can actually be called: keyless, or holding a key.
+        usable = [p for p in pool.values() if p.keyless or p.api_key]
+        # A named default is honoured only if it can actually be called; otherwise
+        # fall through to quality order rather than silently dropping the choice.
+        if default in pool and (pool[default].keyless or pool[default].api_key):
+            specs = [pool[default]] + [p for p in usable if p.name != default]
+        else:
+            # No explicit choice: strongest free/available model first.
+            specs = sorted(usable, key=lambda p: p.quality, reverse=True)
+        return specs
 
     async def available_providers(self) -> list[dict[str, Any]]:
         return [

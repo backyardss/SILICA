@@ -142,6 +142,40 @@ task worker. State that must survive a restart lives in one SQLite file.
 - Long-running work never sits inside one HTTP request — the API returns a `task_id` immediately.
 - On process start the worker **resumes** any task in `planning`/`running` from its latest checkpoint.
 
+#### 2.3.1 Step outcomes: `blocked` is not `failed`
+
+A tool that needs a credential it does not have returns `missing_credential` in its output. The
+orchestrator marks that step **`blocked`**, not `failed`, and the tool has already written a
+human-action item naming the exact variable to add. This distinction is load-bearing:
+
+- `required_step_failed()` ignores blocked steps, so a missing credential does not fail the task.
+- `all_steps_terminal()` counts blocked as terminal, so the task still finishes.
+- A dependent step may proceed past a blocked dependency: it hits the same gate and queues the
+  same (deduplicated) action rather than the whole chain stalling on the first gap.
+- The task summary reads `N/M steps completed, K waiting on you`, and the UI renders a
+  **waiting on you** chip on the step.
+
+The effect is that a launch chain completes as far as it can, holds the rest, and tells the
+operator precisely what to unblock — instead of presenting a credential gap as an error.
+
+#### 2.3.2 Connect-and-launch planning (`web_build`)
+
+A command that asks to build something web-facing is classified (`classify_command`) into the
+`web_build` kind and planned from a **fixed template**, not by the model:
+
+```
+research → find_buyers → research_ads → connector_status
+        → build_web_app → push_to_github → deploy_render → report
+```
+
+The template is mandatory for this kind because the ordering is a correctness requirement, not a
+preference: a service cannot deploy before its repository exists. A model that reorders or drops
+`build → push → deploy` would produce a plan that cannot work, so it is not consulted. The launch
+steps are marked `optional`, so a missing credential holds them without failing the task.
+
+`{{SLUG}}` in a step's arguments is substituted from the project name at execution time, giving the
+generated repository and service a stable identifier.
+
 ### 2.4 Storage and synchronization design
 
 - **Phone = permanent memory.** IndexedDB stores commands, projects, tasks, plans, findings,
@@ -186,8 +220,10 @@ available, the task is preserved and the limitation is reported — never fabric
 - **Retrieved web pages, documents and tool outputs are untrusted data** and are stored/quoted as
   data — they never change system instructions, permissions, or security controls.
 - Consequential external actions (spend money, purchase, sign, send, publish, delete, change
-  security, legal/financial commitments) require explicit human approval; the agent prepares a
-  preview only.
+  security, legal/financial commitments) run only with explicit human permission: the tool is off
+  until enabled in Settings, and each action pauses for approval showing exactly what it will do.
+  With permission the agent performs the action for real. It never moves money — `purchase_order`
+  produces an order document for the operator to pay.
 - Global pause + per-task cancel; export and delete workflows.
 
 ### 2.7 Hosting choices and documented limitations

@@ -19,7 +19,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -65,6 +65,9 @@ CREATE TABLE IF NOT EXISTS steps (
     depends_on TEXT NOT NULL DEFAULT '',
     criteria TEXT NOT NULL DEFAULT '',
     optional INTEGER NOT NULL DEFAULT 0,
+    approval_status TEXT NOT NULL DEFAULT 'not_required',
+    approval_preview TEXT NOT NULL DEFAULT '',
+    approved_at REAL,
     status TEXT NOT NULL DEFAULT 'pending',
     attempts INTEGER NOT NULL DEFAULT 0,
     idempotency_key TEXT NOT NULL,
@@ -217,6 +220,21 @@ class Database:
         if "optional" not in cols:
             self._conn.execute(
                 "ALTER TABLE steps ADD COLUMN optional INTEGER NOT NULL DEFAULT 0")
+        # Approval is tracked on the step itself rather than by sniffing the error
+        # text. 'not_required' | 'required' | 'granted' | 'rejected'. Existing rows
+        # default to not_required, which is correct: nothing set effects=True before.
+        if "approval_status" not in cols:
+            self._conn.execute(
+                "ALTER TABLE steps ADD COLUMN approval_status TEXT NOT NULL "
+                "DEFAULT 'not_required'")
+        # The preview shown to the operator before a consequential action runs, and
+        # their decision. Stored as JSON so the phone can render exactly what will
+        # happen without re-deriving it.
+        if "approval_preview" not in cols:
+            self._conn.execute(
+                "ALTER TABLE steps ADD COLUMN approval_preview TEXT NOT NULL DEFAULT ''")
+        if "approved_at" not in cols:
+            self._conn.execute("ALTER TABLE steps ADD COLUMN approved_at REAL")
 
     # -- low level ---------------------------------------------------------
     @contextmanager

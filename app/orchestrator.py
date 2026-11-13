@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import re
 import socket
 import time
 from typing import Any
@@ -26,7 +28,7 @@ from .planner import build_plan, model_plan
 from .report import compose_report
 from .store import Store
 from .tools import Registry
-from .tools.base import ToolContext
+from .tools.base import Tool, ToolContext
 
 LEASE_SECONDS = 120
 
@@ -200,7 +202,10 @@ class Orchestrator:
         kind = task.get("kind", "general")
         command = task["command"]
         use_model = bool(self.store.db.get_setting("use_model_planner", True))
-        if kind == "business_investigation" or not use_model:
+        # `web_build` must follow the template: the order build -> push -> deploy is
+        # a correctness requirement (a service cannot deploy before its repository
+        # exists), so it is not left to the model to reorder or drop.
+        if kind in ("business_investigation", "web_build") or not use_model:
             return build_plan(command, kind, self.registry, permissions, self.settings.max_steps)
         plan, source = await model_plan(command, kind, self.registry, permissions,
                                         self.gateway, self.settings.max_steps)
@@ -235,29 +240,47 @@ class Orchestrator:
                             verification="skipped")
             return
 
-        # effectful tools require explicit approval
-        if tool.effects and self.settings.require_approval_for_effects:
-            self.store.update_step(step["id"], status="failed",
-                                   error="effectful tool requires approval")
-            self.store.set_task_state(task["id"], "waiting_approval",
-                                      approval_reason=f"Step '{step['title']}' uses "
-                                                      f"{tool.name}, which can cause external effects.")
+        # A tool that reaches outside the app is gated on the operator's consent.
+        # The gate is not a refusal: once the operator has enabled the tool and
+        # approved this specific step, the tool runs for real. We mark the step
+        # rather than failing it, so the approval is a state the phone can render
+        # and the operator can act on, not a disguised error.
+        if tool.effects and self.settings.require_approval_for_effects \
+                and step.get("approval_status") != "granted":
+            preview = self._approval_preview(tool, step)
+            self.store.update_step(
+                step["id"], status="pending", approval_status="required",
+                approval_preview=json.dumps(preview),
+                error="awaiting your approval")
+            self.store.set_task_state(
+                task["id"], "waiting_approval",
+                approval_reason=f"'{step['title']}' uses {tool.name}, which affects "
+                                f"something outside this app.")
             self.store.emit(task["project_id"], task["id"], step["id"], "approval.required",
-                            tool=tool.name, summary=f"Approval required for {tool.name}",
-                            approval="required", level="warning")
+                            tool=tool.name,
+                            summary=f"Approval needed: {step['title']}",
+                            data=preview, approval="required", level="warning")
             return
 
         self.store.update_step(step["id"], status="running",
                                started_at=time.time(), attempts=step["attempts"] + 1)
         self.store.emit(task["project_id"], task["id"], step["id"], "step.start",
                         tool=tool.name, summary=f"Running: {step['title']}",
-                        approval="not_required")
+                        approval="granted" if step.get("approval_status") == "granted"
+                        else "not_required")
 
         ctx = ToolContext(project_id=task["project_id"], task_id=task["id"],
                           step_id=step["id"], data_dir=str(self.settings.data_dir),
                           settings=self.settings, gateway=self.gateway, store=self.store)
 
         args = dict(step["args"])
+        # A template step may carry a slug placeholder. Fill it from the project's
+        # own name so the generated repository and service have a stable identifier.
+        if "{{SLUG}}" in json.dumps(args):
+            project = self.store.get_project(task["project_id"]) or {}
+            base = project.get("name") or task["command"]
+            slug = re.sub(r"[^a-z0-9]+", "-", str(base).lower()).strip("-")[:40] or "site"
+            args = json.loads(json.dumps(args).replace("{{SLUG}}", slug))
         if isinstance(args.get("content"), str) and args["content"] == "{{REPORT}}":
             report, sources, generator = await compose_report(
                 task["command"], task.get("kind", "general"),
@@ -278,17 +301,23 @@ class Orchestrator:
             return
 
         result_dict = result.to_dict()
+        # A missing credential is a wait, not a failure. The tool already queued a
+        # human-action item naming what to provide; mark the step blocked so the
+        # task finishes as "waiting on you" rather than "failed".
+        blocked = (not result.ok and isinstance(result.output, dict)
+                   and result.output.get("missing_credential"))
         self.store.update_step(
-            step["id"], status="done" if result.ok else "failed",
+            step["id"], status="blocked" if blocked else ("done" if result.ok else "failed"),
             output_json=json.dumps(result_dict), error=result.error,
             finished_at=time.time())
         self.store.emit(
             task["project_id"], task["id"], step["id"],
-            "step.result" if result.ok else "step.failed", tool=tool.name,
+            "step.blocked" if blocked else ("step.result" if result.ok else "step.failed"),
+            tool=tool.name,
             summary=result.summary or f"{tool.name} {'ok' if result.ok else 'failed'}",
             data={"output": result.output, "sources": result.sources,
                   "error": result.error, "args": args},
-            level="info" if result.ok else "error",
+            level="warning" if blocked else ("info" if result.ok else "error"),
             verification="verified" if result.verified else "reported",
             files=result.files, retry=step["attempts"])
 
@@ -334,13 +363,19 @@ class Orchestrator:
         steps = self.store.list_steps(task_id)
         done = [s for s in steps if s["status"] == "done"]
         failed_steps = [s for s in steps if s["status"] == "failed"]
+        blocked_steps = [s for s in steps if s["status"] == "blocked"]
         summary = (f"{len(done)}/{len(steps)} steps completed"
-                   + (f", {len(failed_steps)} failed" if failed_steps else ""))
+                   + (f", {len(failed_steps)} failed" if failed_steps else "")
+                   + (f", {len(blocked_steps)} waiting on you" if blocked_steps else ""))
         if failed and not done:
             self.store.set_task_state(task_id, "failed", error=summary,
                                       result_summary=summary)
         elif failed:
             self.store.set_task_state(task_id, "completed", result_summary=summary + " (with errors)")
+        elif blocked_steps:
+            self.store.set_task_state(
+                task_id, "completed",
+                result_summary=summary + " — the held steps resume once you provide the credentials")
         else:
             self.store.set_task_state(task_id, "completed", result_summary=summary)
         self.store.emit(task["project_id"], task_id, None, "task.finished",
@@ -373,32 +408,71 @@ class Orchestrator:
         for s in self.store.list_steps(task_id):
             if s["status"] in ("failed", "retrying"):
                 self.store.update_step(s["id"], status="pending", error=None, attempts=0)
+            elif s.get("approval_status") == "rejected":
+                # A retry is a fresh decision: the step goes back to needing approval
+                # rather than staying refused.
+                self.store.update_step(s["id"], approval_status="not_required",
+                                       status="pending", error=None)
         self.store.set_task_state(task_id, "running", error=None)
         return {"ok": True}
 
+    def _approval_preview(self, tool: Tool, step: dict[str, Any]) -> dict[str, Any]:
+        """Plain description of what the step will do, for the phone to render.
+
+        The operator is consenting to something specific, so the preview names the
+        action and its concrete arguments rather than just the tool. Credentials
+        the tool still needs are listed so approval is not wasted on a step that
+        cannot complete.
+        """
+        missing = [c for c in (tool.requires_credentials or []) if not os.getenv(c, "").strip()]
+        return {
+            "tool": tool.name,
+            "action": tool.description,
+            "title": step["title"],
+            "arguments": step.get("args", {}),
+            "irreversible": tool.name in ("send_email", "publish_site"),
+            "spends_money": tool.name == "purchase_order",
+            "missing_credentials": missing,
+            "ready": not missing,
+            "note": ("Ready to run once you approve." if not missing else
+                     "This will prepare everything it can, then report that "
+                     + ", ".join(missing) + " is still needed before it can finish."),
+        }
+
     def approve(self, task_id: str, reason: str = "") -> dict[str, Any]:
-        """Approve the step that is gated on human approval and continue."""
+        """Approve the step gated on consent and let the worker continue."""
         task = self.store.get_task(task_id)
         if not task or task["state"] != "waiting_approval":
             return {"ok": False, "error": "task is not waiting for approval"}
+        approved = 0
         for s in self.store.list_steps(task_id):
-            if s["status"] == "failed" and "requires approval" in (s["error"] or ""):
-                self.store.update_step(s["id"], status="pending", error=None)
+            if s.get("approval_status") == "required":
+                self.store.update_step(s["id"], status="pending", error=None,
+                                       approval_status="granted", approved_at=time.time())
                 self.store.emit(task["project_id"], task_id, s["id"], "approval.granted",
-                                tool=s["tool"], summary=f"Human approved step: {s['title']}",
+                                tool=s["tool"], summary=f"Approved: {s['title']}",
                                 approval="granted")
+                approved += 1
+        if not approved:
+            return {"ok": False, "error": "no step is awaiting approval"}
         self.store.set_task_state(task_id, "running", approval_reason=None)
-        return {"ok": True}
+        return {"ok": True, "approved": approved}
 
     def reject(self, task_id: str, reason: str = "") -> dict[str, Any]:
+        """Refuse the gated step. The step is skipped, never run."""
         task = self.store.get_task(task_id)
         if not task:
             return {"ok": False, "error": "task not found"}
         for s in self.store.list_steps(task_id):
-            if s["status"] == "pending" and "requires approval" in (s["error"] or ""):
-                self.store.update_step(s["id"], status="skipped", error="rejected by human")
-        self.store.set_task_state(task_id, "cancelled",
-                                  error=f"Rejected by human: {reason}" if reason else "Rejected by human")
+            if s.get("approval_status") == "required":
+                self.store.update_step(s["id"], status="skipped",
+                                       approval_status="rejected",
+                                       error=f"rejected by operator: {reason}"[:300])
+                self.store.emit(task["project_id"], task_id, s["id"], "approval.rejected",
+                                tool=s["tool"], summary=f"Rejected: {s['title']}",
+                                data={"reason": reason}, approval="rejected",
+                                level="warning")
+        self.store.set_task_state(task_id, "running", approval_reason=None)
         return {"ok": True}
 
     def submit(self, project_id: str, command: str, kind: str = "general",

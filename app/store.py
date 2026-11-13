@@ -185,6 +185,10 @@ class Store:
         s["args"] = _loads(s.pop("args_json", None), {})
         s["output"] = _loads(s.pop("output_json", None))
         s["depends_on"] = [x for x in (s.get("depends_on") or "").split(",") if x]
+        # Decode the stored approval preview here so every caller (API, worker, tests)
+        # sees the same structured object rather than a JSON string.
+        raw_preview = s.pop("approval_preview", "") or ""
+        s["approval"] = _loads(raw_preview, None) if raw_preview else None
         return s
 
     def list_steps(self, task_id: str) -> list[dict[str, Any]]:
@@ -192,7 +196,8 @@ class Store:
         return [self.get_step(r["id"]) for r in rows]
 
     def update_step(self, sid: str, **fields: Any) -> None:
-        allowed = {"status", "attempts", "output_json", "error", "started_at", "finished_at"}
+        allowed = {"status", "attempts", "output_json", "error", "started_at",
+                   "finished_at", "approval_status", "approval_preview", "approved_at"}
         sets = {k: v for k, v in fields.items() if k in allowed}
         if not sets:
             return
@@ -221,6 +226,11 @@ class Store:
                     continue
                 if dep["status"] in ("failed", "skipped") and dep.get("optional"):
                     continue
+                # A blocked dependency is one whose credential is still missing. Let
+                # the dependent run: it will hit the same gate and queue the same
+                # action, rather than the whole chain stalling on the first gap.
+                if dep["status"] == "blocked":
+                    continue
                 ready = False
                 break
             if ready:
@@ -229,13 +239,20 @@ class Store:
 
     def all_steps_terminal(self, task_id: str) -> bool:
         steps = self.list_steps(task_id)
-        return all(s["status"] in ("done", "skipped", "failed") for s in steps)
+        return all(s["status"] in ("done", "skipped", "failed", "blocked") for s in steps)
 
     def any_step_failed(self, task_id: str) -> bool:
         return any(s["status"] == "failed" for s in self.list_steps(task_id))
 
+    def blocked_steps(self, task_id: str) -> list[dict[str, Any]]:
+        return [s for s in self.list_steps(task_id) if s["status"] == "blocked"]
+
     def required_step_failed(self, task_id: str) -> bool:
-        """Only a failed non-optional step fails the whole task."""
+        """Only a failed non-optional step fails the whole task.
+
+        A `blocked` step (waiting on a credential) is not a failure: the work is
+        held, not lost, and a human-action item records what to provide.
+        """
         return any(s["status"] == "failed" and not s.get("optional")
                    for s in self.list_steps(task_id))
 
@@ -318,9 +335,20 @@ class Store:
     def add_human_action(self, project_id: str, task_id: str | None, **a: Any) -> dict[str, Any]:
         hid = new_id("act")
         now = _now()
+        title = a.get("title", "")[:300]
+        # The same missing credential is often hit by several steps in one task.
+        # Reuse the open item rather than filling the queue with copies of it.
+        existing = self.db.one(
+            "SELECT * FROM human_actions WHERE project_id=? AND title=? AND status='open'",
+            (project_id, title))
+        if existing:
+            self.db.execute(
+                "UPDATE human_actions SET updated_at=?, task_id=COALESCE(task_id,?) WHERE id=?",
+                (now, task_id, existing["id"]))
+            return self.db.one("SELECT * FROM human_actions WHERE id=?", (existing["id"],))
         row = {
             "id": hid, "project_id": project_id, "task_id": task_id,
-            "title": a.get("title", "")[:300], "description": a.get("description", "")[:4000],
+            "title": title, "description": a.get("description", "")[:4000],
             "why": a.get("why", "")[:2000], "evidence": a.get("evidence", "")[:4000],
             "link": a.get("link", ""), "next_step": a.get("next_step", "")[:2000],
             "draft": a.get("draft", "")[:8000], "est_cost": a.get("est_cost", "")[:200],

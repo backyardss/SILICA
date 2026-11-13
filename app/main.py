@@ -6,6 +6,8 @@ work inside a request - the orchestrator worker executes tasks in the background
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -216,7 +218,10 @@ async def submit_command(body: CommandCreate, request: Request, _: str = Depends
         if existing:
             return {"task": existing, "deduplicated": True}
 
-    task = orch.submit(project_id, body.command, kind=body.kind, priority=body.priority,
+    # Let the wording choose the plan when the caller did not specify one, so the
+    # operator does not have to know which template a command needs.
+    kind = body.kind if body.kind and body.kind != "general" else classify_command(body.command)
+    task = orch.submit(project_id, body.command, kind=kind, priority=body.priority,
                        client_task_id=body.client_task_id)
     return {"task": task, "deduplicated": False}
 
@@ -234,15 +239,39 @@ async def get_task(tid: str, request: Request, _: str = Depends(require_session)
     task = store.get_task(tid)
     if not task:
         raise HTTPException(status_code=404, detail="task not found")
-    return {"task": task, "steps": store.list_steps(tid),
+    steps = store.list_steps(tid)
+    return {"task": task, "steps": steps,
             "events": store.list_events(task_id=tid, limit=200)}
+
+
+@app.get("/api/approvals")
+async def list_approvals(request: Request, _: str = Depends(require_session)):
+    """Every step across all tasks that is waiting for the operator's consent.
+
+    This is the queue the operator works through: each entry says exactly what will
+    happen, whether it can be undone, and whether anything needed is still missing.
+    """
+    store: Store = request.app.state.store
+    out = []
+    for task in store.list_tasks(limit=200):
+        if task["state"] != "waiting_approval":
+            continue
+        for s in store.list_steps(task["id"]):
+            if s.get("approval_status") != "required":
+                continue
+            out.append({"task_id": task["id"], "project_id": task["project_id"],
+                        "step_id": s["id"], "title": s["title"], "tool": s["tool"],
+                        "command": task["command"],
+                        "reason": task.get("approval_reason") or "",
+                        "preview": s.get("approval") or {}})
+    return {"approvals": out, "count": len(out)}
 
 
 @app.post("/api/commands/preview")
 async def preview_command(body: CommandCreate, request: Request,
                           _: str = Depends(require_session)):
     """Return the plan that WOULD be executed, without executing it."""
-    from .planner import build_plan
+    from .planner import build_plan, classify_command
     settings: Settings = request.app.state.settings
     orch: Orchestrator = request.app.state.orchestrator
     perms = orch._permissions()
@@ -478,6 +507,29 @@ async def list_tools(request: Request, _: str = Depends(require_session)):
     store: Store = request.app.state.store
     perms = store.db.get_setting("tool_permissions") or {}
     return {"tools": request.app.state.registry.descriptors(perms)}
+
+
+@app.get("/api/connectors")
+async def connectors_status(request: Request, _: str = Depends(require_session)):
+    """Which external services are connected, and what each one enables.
+
+    Read-only and credential-free: it reports whether each environment variable is
+    present, never the value.
+    """
+    settings: Settings = request.app.state.settings
+    registry = request.app.state.registry
+    tool = registry.get("connector_status")
+    services = []
+    if tool is not None:
+        for service, var, purpose, how in tool._SERVICES:
+            services.append({"service": service, "credential": var, "enables": purpose,
+                             "connected": bool((os.getenv(var) or "").strip()),
+                             "how_to_get": how})
+    return {
+        "services": services,
+        "connected": [s["service"] for s in services if s["connected"]],
+        "not_connected": [s["service"] for s in services if not s["connected"]],
+    }
 
 
 @app.post("/api/tools/probe-model")

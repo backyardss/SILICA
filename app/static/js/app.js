@@ -541,10 +541,18 @@ async function renderWorkspace() {
 
 function stepRow(s) {
   const cls = { done: "ok", failed: "err", running: "run", retrying: "warn",
-                pending: "", skipped: "muted" }[s.status] || "";
-  return `<div class="step ${cls}">
-    <span class="dot ${cls}"></span>
-    <span class="grow">${esc(s.title)} <span class="muted small">[${esc(s.tool)}]</span></span>
+                blocked: "warn", pending: "", skipped: "muted" }[s.status] || "";
+  const awaiting = s.approval_status === "required";
+  const rejected = s.approval_status === "rejected";
+  const granted = s.approval_status === "granted";
+  const blocked = s.status === "blocked";
+  const extra = awaiting ? `<span class="chip">awaiting approval</span>`
+    : blocked ? `<span class="chip">waiting on you</span>`
+    : granted ? `<span class="chip">approved</span>`
+    : rejected ? `<span class="chip">rejected</span>` : "";
+  return `<div class="step ${cls} ${awaiting ? "awaiting" : ""}">
+    <span class="dot ${awaiting ? "warn" : cls}"></span>
+    <span class="grow">${esc(s.title)} <span class="muted small">[${esc(s.tool)}]</span>${extra}</span>
     ${badge(s.status, cls)}
   </div>`;
 }
@@ -606,6 +614,7 @@ function eventRow(e) {
 
 /* ---- Human-action queue ---- */
 async function renderActions() {
+  await renderApprovals();
   const actions = await DB.all("human_actions");
   actions.sort((a, b) => b.created_at - a.created_at);
   const open = actions.filter((a) => a.status === "open" || a.status === "in_progress");
@@ -613,6 +622,77 @@ async function renderActions() {
   $("#actions-body").innerHTML = actions.length ? actions.map(actionRow).join("") :
     `<p class="muted">No actions require your attention yet.</p>`;
   $$("[data-action-status]").forEach((b) => b.onclick = () => updateAction(b.dataset.actionStatus, b.dataset.status));
+}
+
+/* ---- Approvals: the consent queue ----
+ * These are steps the agent has reached that change something outside the app.
+ * They cannot run until you decide, so each one is shown with exactly what it
+ * will do, whether it can be undone, and whether anything it needs is missing. */
+async function renderApprovals() {
+  const root = $("#approvals-body");
+  if (!root) return;
+  if (!state.online || !state.authed) {
+    root.innerHTML = `<p class="muted small">Approvals need a connection: the decision is sent to
+      the server, so it is unavailable offline.</p>`;
+    return;
+  }
+  let list = [];
+  try { list = (await API.approvals()).approvals || []; }
+  catch (e) { root.innerHTML = `<p class="muted small">Could not load approvals: ${esc(e.message)}</p>`; return; }
+
+  if (!list.length) {
+    root.innerHTML = `<p class="muted small">Nothing is waiting for approval. Consequential
+      actions (publishing, sending, ordering, registering) appear here before they run.</p>`;
+    return;
+  }
+  root.innerHTML = `<div class="section-label">Waiting for your approval (${list.length})</div>` +
+    list.map(approvalCard).join("");
+  $$("[data-approve-step]").forEach((b) => b.onclick = () => decide(b.dataset.approveStep, "approve"));
+  $$("[data-reject-step]").forEach((b) => b.onclick = () => decide(b.dataset.rejectStep, "reject"));
+}
+
+function approvalCard(a) {
+  const p = a.preview || {};
+  const flags = [];
+  if (p.irreversible) flags.push(badge("cannot be undone", "err"));
+  if (p.spends_money) flags.push(badge("spends money", "warn"));
+  if (p.missing_credentials && p.missing_credentials.length)
+    flags.push(badge(`needs ${p.missing_credentials.join(", ")}`, "warn"));
+  else flags.push(badge("ready to run", "ok"));
+
+  const argRows = Object.entries(p.arguments || {})
+    .map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(typeof v === "string" ? v : JSON.stringify(v))}</dd>`)
+    .join("");
+
+  return `<div class="approval-card">
+    <div class="approval-head">
+      <span class="tile-num warn-text" style="font-size:1.2rem">⚠</span>
+      <h3 class="grow">${esc(a.title)}</h3>
+      ${badge(p.tool || a.tool, "")}
+    </div>
+    <div class="approval-what">${esc(p.action || "")}</div>
+    ${a.command ? `<div class="small muted">From: “${esc(a.command.slice(0, 140))}”</div>` : ""}
+    ${argRows ? `<dl class="approval-args">${argRows}</dl>` : ""}
+    <div class="approval-flags">${flags.join("")}</div>
+    <div class="approval-note ${p.ready ? "ready" : "blocked"}">${esc(p.note || "")}</div>
+    <div class="approval-actions">
+      <button class="btn approve" data-approve-step="${esc(a.task_id)}">Approve and run</button>
+      <button class="btn reject" data-reject-step="${esc(a.task_id)}">Reject</button>
+    </div>
+  </div>`;
+}
+
+async function decide(tid, action) {
+  const verb = action === "approve" ? "approve" : "reject";
+  if (!confirm(`Are you sure you want to ${verb} this action?`)) return;
+  try {
+    if (action === "approve") await API.approve(tid, "approved from phone");
+    else await API.reject(tid, "rejected from phone");
+    await refreshTask(tid);
+    await syncNow(false);
+    await renderAll();
+    toast(action === "approve" ? "Approved — the step will run" : "Rejected — the step will be skipped", "ok");
+  } catch (e) { toast(`${verb} failed: ${e.message}`, "err"); }
 }
 
 function actionRow(a) {
@@ -693,7 +773,20 @@ async function renderSettings() {
 
     <div class="card">
       <h3>Tool permissions</h3>
+      <p class="small muted">Tools marked <em>external effects</em> change something outside this
+        app — publishing a site, sending email, preparing an order, or assembling a registration
+        filing. They are off until you switch them on here. Even when on, each individual action
+        pauses for your approval before it runs. Nothing here can spend money.</p>
       <div id="tool-list"><p class="muted small">Loading…</p></div>
+    </div>
+
+    <div class="card">
+      <h3>Connected services</h3>
+      <p class="small muted">This is what lets the agent actually launch work rather than hand you
+        files: push the site to a repository, deploy it live, publish to WordPress, or research and
+        run ads. Each service is off until its credential is present on the server. The agent never
+        sees the value — only whether it exists.</p>
+      <div id="connector-list"><p class="muted small">Loading…</p></div>
     </div>
 
     <div class="card">
@@ -754,6 +847,7 @@ async function renderSettings() {
 
   bindSettings(s);
   loadTools();
+  loadConnectors();
 }
 
 async function loadTools() {
@@ -780,6 +874,26 @@ async function loadTools() {
     });
   } catch {
     $("#tool-list").innerHTML = `<p class="muted small">Server unreachable; permissions unavailable offline.</p>`;
+  }
+}
+
+async function loadConnectors() {
+  const el = $("#connector-list");
+  if (!el) return;
+  try {
+    const { services } = await API.connectors();
+    el.innerHTML = services.map((c) => `
+      <div class="row tool">
+        <div class="grow">
+          <strong>${esc(c.service)}</strong>
+          <div class="small muted">${esc(c.enables)}</div>
+          <div class="small">${badge(c.connected ? "connected" : "not connected", c.connected ? "ok" : "muted")}
+            <span class="muted">needs ${esc(c.credential)}</span></div>
+          ${c.connected ? "" : `<div class="small muted">How to get it: ${esc(c.how_to_get)}</div>`}
+        </div>
+      </div>`).join("");
+  } catch {
+    el.innerHTML = `<p class="muted small">Server unreachable; connector status unavailable offline.</p>`;
   }
 }
 

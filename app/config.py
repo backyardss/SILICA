@@ -32,15 +32,18 @@ class Settings:
     data_dir: Path = field(default_factory=lambda: Path("./data"))
     cookie_secure: bool = False
 
-    default_provider: str = "pollinations"
+    # Empty means "choose the strongest available provider" (see gateway).
+    # Pollinations keyless is the last-resort fallback, not the default: it
+    # serves a 20B reasoning model at one reply per 45 s.
+    default_provider: str = ""
     pollinations_token: str = ""
 
     groq_api_key: str = ""
-    groq_model: str = "llama-3.3-70b-versatile"
+    groq_model: str = "openai/gpt-oss-120b"
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.0-flash"
+    gemini_model: str = "gemini-2.5-flash"
     openrouter_api_key: str = ""
-    openrouter_model: str = "google/gemma-3-27b-it:free"
+    openrouter_model: str = "google/gemma-4-31b-it:free"
     openai_api_key: str = ""
     openai_model: str = "gpt-4o-mini"
     openai_base_url: str = "https://api.openai.com/v1"
@@ -68,14 +71,14 @@ class Settings:
             port=_int("PORT", 8000),
             data_dir=Path(os.getenv("DATA_DIR", "./data")),
             cookie_secure=_bool("COOKIE_SECURE", False),
-            default_provider=os.getenv("DEFAULT_PROVIDER", "pollinations").strip() or "pollinations",
+            default_provider=os.getenv("DEFAULT_PROVIDER", "").strip(),
             pollinations_token=os.getenv("POLLINATIONS_TOKEN", "").strip(),
             groq_api_key=os.getenv("GROQ_API_KEY", "").strip(),
-            groq_model=os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip(),
+            groq_model=os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip(),
             gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
-            gemini_model=os.getenv("GEMINI_MODEL", "gemini-2.0-flash").strip(),
+            gemini_model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip(),
             openrouter_api_key=os.getenv("OPENROUTER_API_KEY", "").strip(),
-            openrouter_model=os.getenv("OPENROUTER_MODEL", "google/gemma-3-27b-it:free").strip(),
+            openrouter_model=os.getenv("OPENROUTER_MODEL", "google/gemma-4-31b-it:free").strip(),
             openai_api_key=os.getenv("OPENAI_API_KEY", "").strip(),
             openai_model=os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip(),
             openai_base_url=os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").strip(),
