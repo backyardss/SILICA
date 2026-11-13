@@ -82,7 +82,15 @@ otherwise block-buffered when redirected to a file.
   fails a stalled task after three ineligible passes.
 - `search_web` can return an unrelated popular page for a specific query (a dictionary
   entry for a word in the query). `_filter_relevant` drops results sharing no meaningful
-  word with the query, but keeps the original list when nothing is relevant so a live
-  backend never looks empty.
+  word with the query, and `_LOW_VALUE_DOMAINS` drops dictionary and text-generator hosts
+  outright (a definition of a query acronym is not business evidence). If every raw result
+  is filtered out, the tool reports an honest failure instead of success with no sources.
+- Pollinations intermittently returns 400 `output_token_limit_exceeded` for a large prompt
+  when the routed model spends its budget on reasoning. It is not a rate limit, so there is
+  nothing to wait for; `compose_report` retries with a varied budget (3000, 2000, 3000).
+  The deterministic fallback names the real cause rather than always claiming no provider.
+- The model numbers its report headings ("## 5. Calculation Steps"), so `_drop_written_sections`
+  compares normalised words, not exact strings, to avoid repeating the guaranteed sections.
+  The bundled "Estimates and assumptions" block is dropped only when the model wrote both.
 - The report tail can stop mid-sentence at the model's token limit.
   `report._trim_incomplete_tail` removes the unfinished last line and notes the cut.
