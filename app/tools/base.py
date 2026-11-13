@@ -89,6 +89,8 @@ class Tool:
                 return False, f"argument '{key}' must be {spec.get('type')}"
             if "enum" in spec and value not in spec["enum"]:
                 return False, f"argument '{key}' must be one of {spec['enum']}"
+            if spec.get("format") == "uri" and not str(value).startswith(("http://", "https://")):
+                return False, f"argument '{key}' must be an http(s) URL"
         return True, ""
 
     async def run(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:

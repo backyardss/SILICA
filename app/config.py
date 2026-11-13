@@ -47,6 +47,11 @@ class Settings:
 
     openalex_api_key: str = ""
 
+    # When set, the gateway has no providers at all. Used to exercise the
+    # deterministic no-model path (and in CI, where outbound model access may be
+    # blocked). The app must still produce a real report from real evidence.
+    offline_mode: bool = False
+
     retention_hours: int = 72
     max_steps: int = 40
     max_concurrent_tasks: int = 2
@@ -75,6 +80,7 @@ class Settings:
             openai_model=os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip(),
             openai_base_url=os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").strip(),
             openalex_api_key=os.getenv("OPENALEX_API_KEY", "").strip(),
+            offline_mode=_bool("OFFLINE_MODE", False),
             retention_hours=_int("RETENTION_HOURS", 72),
             max_steps=_int("MAX_STEPS", 40),
             max_concurrent_tasks=_int("MAX_CONCURRENT_TASKS", 2),

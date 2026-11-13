@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 import urllib.parse
 import urllib.robotparser
@@ -98,6 +99,7 @@ class ToolSearchWeb(Tool):
                       "Try a narrower query or retry later.",
                 summary=f"search_web: 0 results for {query!r}",
             )
+        results = _filter_relevant(query, results)
         return ToolResult(
             ok=True, output={"query": query, "results": results},
             summary=f"search_web: {len(results)} results for {query!r}",
@@ -106,13 +108,40 @@ class ToolSearchWeb(Tool):
         )
 
 
+_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "from", "that", "this", "are", "was", "were",
+    "what", "when", "which", "how", "why", "best", "top", "vs", "into", "than",
+    "over", "under", "about", "your", "you", "our", "its", "his", "her", "their",
+})
+
+
+def _filter_relevant(query: str, results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop results that share no meaningful word with the query.
+
+    A general search backend sometimes answers a specific query with an unrelated
+    popular page (for example a dictionary entry for a word in the query). Those
+    would otherwise be recorded as evidence. If the filter would remove every
+    result, the original list is kept so a live backend never looks empty.
+    """
+    terms = {t for t in re.findall(r"[a-z0-9]{3,}", query.lower())
+             if t not in _STOPWORDS and not t.isdigit()}
+    if not terms:
+        return results
+    kept = []
+    for r in results:
+        hay = f"{r.get('title','')} {r.get('snippet','')} {r.get('url','')}".lower()
+        if any(t in hay for t in terms):
+            kept.append(r)
+    return kept or results
+
+
 class ToolFetchPage(Tool):
     name = "fetch_page"
     description = ("Retrieve an accessible web page and extract its readable text, title, "
                    "and any publication date. Respects robots.txt.")
     input_schema = {
         "type": "object",
-        "properties": {"url": {"type": "string"}, "max_chars": {"type": "integer"}},
+        "properties": {"url": {"type": "string", "format": "uri"}, "max_chars": {"type": "integer"}},
         "required": ["url"],
     }
     timeout = 45

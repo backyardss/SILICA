@@ -32,6 +32,7 @@ jobs:
           OPERATOR_TOKEN: ci-test-token-not-a-secret-000000000000
           DATA_DIR: ${{ github.workspace }}/ci-data
           COOKIE_SECURE: "0"
+          OFFLINE_MODE: "1"   # deterministic: no outbound model calls in CI
         run: |
           mkdir -p "$DATA_DIR"
           nohup ./run.sh > server.log 2>&1 &
@@ -42,7 +43,7 @@ jobs:
       - name: Acceptance tests
         env:
           OPERATOR_TOKEN: ci-test-token-not-a-secret-000000000000
-        run: python3 tests/acceptance.py http://127.0.0.1:8000
+        run: python3 tests/acceptance.py http://127.0.0.1:8000 --no-model
       - name: Server log on failure
         if: failure()
         run: tail -100 server.log

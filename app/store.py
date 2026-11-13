@@ -151,10 +151,16 @@ class Store:
             sid = ids[idx]
             deps = []
             for d in s.get("depends_on", []) or []:
+                resolved = None
                 if isinstance(d, int) and 0 <= d < len(ids):
-                    deps.append(ids[d])
+                    resolved = ids[d]
                 elif isinstance(d, str) and d:
-                    deps.append(d)
+                    resolved = d
+                # A step must never depend on itself, and only on an earlier step:
+                # a self-dependency would make it permanently ineligible and the
+                # worker would spin without ever running it.
+                if resolved and resolved != sid and resolved in ids[:idx]:
+                    deps.append(resolved)
             self.db.insert("steps", {
                 "id": sid, "task_id": task_id, "idx": idx,
                 "title": s.get("title", f"Step {idx + 1}"),

@@ -49,6 +49,13 @@ def _tool_catalogue(registry: Registry, permissions: dict[str, bool]) -> str:
     return "\n".join(lines) or "- (no tools enabled)"
 
 
+# Evidence-gathering tools. A failure here reduces the evidence available but must
+# not fail the task: the report is still written from whatever was collected.
+OPTIONAL_BY_DEFAULT = frozenset({
+    "search_web", "wikipedia", "scholarly_search", "fetch_page",
+})
+
+
 def business_investigation_plan(command: str, subject: str) -> list[dict[str, Any]]:
     """Deterministic, evidence-first plan for assessing a business idea."""
     return [
@@ -184,10 +191,14 @@ def _validate_plan(raw: dict[str, Any], registry: Registry,
     steps = raw.get("steps")
     if not isinstance(steps, list) or not steps:
         return None
-    cleaned: list[dict[str, Any]] = []
-    for i, s in enumerate(steps[:max_steps]):
+    steps = steps[:max_steps]
+
+    # Pass 1: decide which raw steps survive. Dropped steps must not shift the
+    # meaning of a later step's `depends_on`, which refers to raw indices.
+    kept: list[tuple[int, dict[str, Any], Any]] = []
+    for i, s in enumerate(steps):
         if not isinstance(s, dict):
-            return None
+            continue
         tool_name = str(s.get("tool", ""))
         tool = registry.get(tool_name)
         if tool is None or not permissions.get(tool_name, tool.default_enabled):
@@ -196,12 +207,32 @@ def _validate_plan(raw: dict[str, Any], registry: Registry,
         ok, _ = tool.validate_args(args)
         if not ok:
             continue
-        deps = [d for d in (s.get("depends_on") or [])
-                if isinstance(d, int) and 0 <= d < i]
+        kept.append((i, s, tool))
+
+    # Pass 2: build raw-index -> compacted-index map, then translate dependencies.
+    raw_to_clean = {raw_i: clean_i for clean_i, (raw_i, _, _) in enumerate(kept)}
+    cleaned: list[dict[str, Any]] = []
+    for clean_i, (_, s, tool) in enumerate(kept):
+        deps = []
+        for d in (s.get("depends_on") or []):
+            if not isinstance(d, int):
+                continue
+            mapped = raw_to_clean.get(d)
+            # Keep only dependencies on steps that survived and come strictly
+            # earlier. This is what prevents a self-dependency or a cycle.
+            if mapped is not None and mapped < clean_i:
+                deps.append(mapped)
+        # A step is optional if the model said so, or if it only gathers evidence:
+        # a failed search or fetch must not fail the whole task, because the report
+        # can still be written from whatever evidence was collected. Steps that
+        # compute or write are required.
+        optional = bool(s.get("optional")) or tool.name in OPTIONAL_BY_DEFAULT
         cleaned.append({
-            "title": str(s.get("title", f"Step {i + 1}"))[:200],
-            "tool": tool_name, "args": args, "depends_on": deps,
+            "title": str(s.get("title", f"Step {clean_i + 1}"))[:200],
+            "tool": tool.name, "args": s.get("args") if isinstance(s.get("args"), dict) else {},
+            "depends_on": deps,
             "criteria": str(s.get("criteria", ""))[:300],
+            "optional": optional,
         })
     # If the model produced steps but none survived validation, reject the whole
     # plan so the caller falls back to the deterministic template (which filters

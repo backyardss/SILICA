@@ -116,6 +116,8 @@ class ModelGateway:
                 "openai", s.openai_base_url.rstrip("/"), s.openai_model, s.openai_api_key),
         }
         default = (s.default_provider or "pollinations").lower()
+        if s.offline_mode:
+            return []
         if default in pool:
             specs.append(pool[default])
         for name, spec in pool.items():

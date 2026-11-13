@@ -219,6 +219,8 @@ async def compose_report(command: str, kind: str, events: list[dict[str, Any]],
             if comp.text.strip():
                 body = _trim_incomplete_tail(comp.text.strip())
                 suffix = _drop_written_sections(guaranteed, body)
+                if not body.endswith("\n"):
+                    body += "\n"
                 return body + suffix, sources, f"model:{comp.provider}:{comp.model}"
         except ModelError:
             pass
@@ -308,12 +310,18 @@ def _render_calculations(calcs: list[dict[str, Any]]) -> list[str]:
     return lines
 
 
-def _fmt(obj: Any) -> str:
+def _fmt(obj: Any, limit: int = 600) -> str:
+    """Render an object as compact JSON for the report.
+
+    Truncation is marked explicitly: a silent cut mid-token looks like malformed
+    data and is harder to read than a clear "truncated" note.
+    """
     try:
         import json
-        return json.dumps(obj, separators=(",", ":"))[:300]
+        s = json.dumps(obj, separators=(",", ":"))
     except Exception:  # noqa: BLE001
-        return str(obj)[:300]
+        s = str(obj)
+    return s if len(s) <= limit else s[:limit] + " …(truncated)"
 
 
 def _deterministic_report(command: str, kind: str, evidence: str,

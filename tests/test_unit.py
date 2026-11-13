@@ -202,6 +202,87 @@ def test_task_not_failed_by_optional_step_only():
     assert store.required_step_failed(t["id"]) is False
 
 
+def test_model_plan_marks_evidence_steps_optional():
+    """A model plan that fails a research step must not fail the whole task.
+
+    Regression: a model-planned fetch_page step with a bad URL made the task fail,
+    even though the report could still be written from the evidence collected.
+    """
+    from app.planner import _validate_plan
+    _, _, reg, _ = _fresh()
+    perms = {n: True for n in ("search_web", "fetch_page", "write_file", "business_model")}
+    raw = {"steps": [
+        {"title": "search", "tool": "search_web", "args": {"query": "x"}},
+        {"title": "fetch", "tool": "fetch_page", "args": {"url": "https://example.org/a"}},
+        {"title": "model", "tool": "business_model",
+         "args": {"sell_price": 10, "unit_cost": 4}},
+        {"title": "report", "tool": "write_file", "args": {"path": "r.md", "content": "x"}},
+    ]}
+    cleaned = _validate_plan(raw, reg, perms, 20)
+    by_tool = {c["tool"]: c for c in cleaned}
+    assert by_tool["search_web"]["optional"] is True, "research steps must be optional"
+    assert by_tool["fetch_page"]["optional"] is True, "fetch_page must be optional"
+    assert by_tool["business_model"].get("optional") is not True, "compute steps are required"
+    assert by_tool["write_file"].get("optional") is not True, "the report is required"
+
+
+def test_plan_dependencies_never_self_reference():
+    """Dropping an invalid step must not make a later step depend on itself.
+
+    Regression: raw-index dependencies were kept against a compacted index, so a
+    step could end up depending on its own id and never become eligible. The
+    worker then looped forever setting the task back to running.
+    """
+    from app.planner import _validate_plan
+    _, store, reg, _ = _fresh()
+    perms = {n: True for n in ("search_web", "business_model", "write_file")}
+    raw = {"steps": [
+        {"title": "search", "tool": "search_web", "args": {"query": "x"}},
+        {"title": "bad", "tool": "fetch_page", "args": {"url": "not-a-url"}},  # dropped
+        {"title": "model", "tool": "business_model", "args": {"sell_price": 10, "unit_cost": 4},
+         "depends_on": [1]},  # points at the dropped step
+        {"title": "report", "tool": "write_file", "args": {"path": "r.md", "content": "x"},
+         "depends_on": [0, 1, 2]},
+    ]}
+    cleaned = _validate_plan(raw, reg, perms, 20)
+    assert [c["tool"] for c in cleaned] == ["search_web", "business_model", "write_file"]
+    # every dependency index must be strictly earlier than the step
+    for i, c in enumerate(cleaned):
+        for d in c["depends_on"]:
+            assert isinstance(d, int) and d < i, f"step {i} has bad dep {d}"
+
+    # and the store must refuse a self-dependency even if one is passed directly
+    p = store.create_project("P", "")
+    t = store.create_task(p["id"], "cmd")
+    steps = store.create_steps(t["id"], [
+        {"title": "a", "tool": "search_web", "args": {}},
+        {"title": "b", "tool": "write_file", "args": {}, "depends_on": [0, 1]},
+    ])
+    assert steps[1]["depends_on"] == [steps[0]["id"]], "self-dependency must be dropped"
+
+
+def test_search_results_filtered_for_relevance():
+    """A general backend sometimes answers a specific query with an unrelated page.
+
+    Those hits must not be recorded as evidence, but a live backend must never be
+    made to look empty: if nothing is relevant, the original list is kept.
+    """
+    from app.tools.research import _filter_relevant
+    query = "top reusable water bottle brands price 2024"
+    results = [
+        {"title": "Top - definition of top by The Free Dictionary",
+         "url": "https://thefreedictionary.com/top", "snippet": ""},
+        {"title": "Best Reusable Water Bottles of 2024 - Wirecutter",
+         "url": "https://nytimes.com/wirecutter/best-water-bottle",
+         "snippet": "Tested for price and durability."},
+    ]
+    kept = _filter_relevant(query, results)
+    assert len(kept) == 1 and "Wirecutter" in kept[0]["title"]
+    # nothing relevant -> keep the original rather than returning nothing
+    junk = [{"title": "Top Games", "url": "https://topgames.gg", "snippet": ""}]
+    assert _filter_relevant("reusable water bottle market size", junk) == junk
+
+
 def test_human_action_queue_roundtrip():
     _, store, _, _ = _fresh()
     p = store.create_project("P", "")

@@ -15,7 +15,7 @@ verified platform limits, and `README.md` for the operator manual.
 cp .env.example .env    # then set OPERATOR_TOKEN
 ./run.sh                # serves API + PWA on $PORT (default 8000)
 
-python3 tests/test_unit.py                    # 15 deterministic tests, no network
+python3 tests/test_unit.py                    # 18 deterministic tests, no network
 OPERATOR_TOKEN=<token> python3 tests/acceptance.py http://localhost:8000   # A-J
 ```
 
@@ -47,6 +47,18 @@ otherwise block-buffered when redirected to a file.
 - **Optional steps must not block the report.** Research steps are marked
   `optional: True`; `store.next_eligible_step` treats a failed optional dependency as
   resolved, and `store.required_step_failed` is the gate for failing a task.
+  `planner._validate_plan` must keep this flag: a model plan that omits `optional` on
+  evidence steps still gets it from `OPTIONAL_BY_DEFAULT`, otherwise one bad URL fails
+  the whole task.
+- **Dependencies are indices into the plan the model produced.** `_validate_plan` drops
+  invalid steps in a first pass, then translates `depends_on` through a raw-to-compacted
+  index map and keeps only dependencies that are strictly earlier. Translating against
+  the compacted index instead lets a step depend on itself, which makes it permanently
+  ineligible. `store.create_steps` refuses a self-dependency as a second line of defence,
+  and the worker's stall guard fails a task that cannot make progress rather than looping.
+- **A URL argument is validated at plan time.** `fetch_page.url` carries
+  `"format": "uri"` and `Tool.validate_args` enforces the http(s) prefix, so a
+  model-invented non-URL is dropped during planning instead of failing at run time.
 - **Migrations are additive.** `SCHEMA_VERSION` bumps go with an entry in
   `Database._migrate_additive` that adds columns with `ALTER TABLE ... ADD COLUMN`.
   Never drop a column or table that holds user data.
@@ -64,3 +76,13 @@ otherwise block-buffered when redirected to a file.
   a platform-injected `PORT`/`DATA_DIR` is never overridden by a stale `.env`.
 - The acceptance H4/H5 checks look for secret *values*, not the words "token"/"api_key",
   because `completion_tokens` and a form field name are not leaks.
+- A model-planned task once looped forever emitting `task.state → running`. The cause was
+  a step that depended on its own id, so `next_eligible_step` always returned `None` while
+  the loop re-set the state. Both the planner and the store now prevent it, and the worker
+  fails a stalled task after three ineligible passes.
+- `search_web` can return an unrelated popular page for a specific query (a dictionary
+  entry for a word in the query). `_filter_relevant` drops results sharing no meaningful
+  word with the query, but keeps the original list when nothing is relevant so a live
+  backend never looks empty.
+- The report tail can stop mid-sentence at the model's token limit.
+  `report._trim_incomplete_tail` removes the unfinished last line and notes the cut.

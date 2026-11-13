@@ -151,6 +151,7 @@ class Orchestrator:
 
         # 2) execute eligible steps
         executed = 0
+        stall_guard = 0
         while executed < self.settings.max_steps:
             fresh = self.store.get_task(task_id)
             if not fresh:
@@ -160,7 +161,20 @@ class Orchestrator:
                 return
             step = self.store.next_eligible_step(task_id)
             if step is None:
-                break
+                if self.store.all_steps_terminal(task_id):
+                    break
+                # Steps remain but none is eligible: a dependency cycle or a
+                # dangling dependency. Do not spin - fail the task with a reason.
+                stall_guard += 1
+                if stall_guard >= 3:
+                    self.store.emit(task["project_id"], task_id, None, "task.stalled",
+                                    summary="No eligible step but steps remain pending; "
+                                            "failing to avoid a loop", level="error")
+                    await self._finish(task_id, failed=True)
+                    return
+                await asyncio.sleep(0.5)
+                continue
+            stall_guard = 0
             await self._run_step(fresh, step)
             executed += 1
             self.store.update_task(task_id, lease_expires=time.time() + LEASE_SECONDS)
