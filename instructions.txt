@@ -12,12 +12,17 @@ computer is clearly marked. Nothing here asks you to pay for anything.
 1. WHAT THIS IS
 ------------------------------------------------------------------
 
-It is a private assistant that researches business ideas for you and writes
-up what it finds, with sources.
+It is a private assistant that researches business ideas for you, writes up
+what it finds with sources, and can go on to build and launch the things it
+recommends.
 
 You type a goal, for example:
 
     "Investigate whether starting a small clothing business is worthwhile."
+
+or:
+
+    "Build me a website for selling linen shirts."
 
 It then:
 
@@ -27,10 +32,13 @@ It then:
   - writes a report you can read and export
   - makes a separate to-do list of things only you can do
     (phone a supplier, sign something, approve a purchase)
+  - and, if you ask it to build something, it can write a working website,
+    put the code on GitHub, deploy it to a free host, and publish it
 
 It is honest about limits. If the evidence is weak, it says so. If a fact
 cannot be found, it does not make one up. If the numbers say the idea is
-poor, it will tell you that instead of flattering you.
+poor, it will tell you that instead of flattering you. If a step needs
+something you have not set up yet, it says exactly what is missing.
 
 
 ------------------------------------------------------------------
@@ -38,7 +46,8 @@ poor, it will tell you that instead of flattering you.
 ------------------------------------------------------------------
 
   - It is not a chatbot. It does not chat for fun.
-  - It does not spend money. Ever. It cannot buy anything.
+  - It does not spend money. Ever. It cannot buy anything. Any tool that
+    could cost money is switched off and stays off until you turn it on.
   - It does not sign contracts or send messages for you.
   - It does not run by itself on your phone. See the next section -
     this matters.
@@ -64,20 +73,27 @@ You have two ways to have a server:
 OPTION A is recommended. Once set up, it keeps working, and you just tap
 the app. Section 5 covers it.
 
+The good news: you do NOT need to install an Android app file. The app is
+a website that you add to your home screen. Section 6 covers it.
+
 
 ------------------------------------------------------------------
 4. WHAT IS IN THIS REPOSITORY
 ------------------------------------------------------------------
 
-  dist/business-operator.apk   <- the Android app you install
   instructions.txt             <- this file
   README.md                    <- technical overview
   DEPLOYMENT.md                <- detailed deployment notes
   ARCHITECTURE.md              <- how it is built and why
-  app/                         <- the server code
-  android/                     <- the source used to build the APK
-  tests/                       <- automated tests
+  app/                         <- the server code (includes the app you see)
+  android/                     <- optional: source for a separate Android app
   dist/ai-business-operator.tar.gz <- the server, ready to unpack
+  dist/business-operator.apk   <- optional Android app (you probably do not
+                                  need this - see section 6)
+  tests/                       <- automated tests
+  render.yaml                  <- the settings a free host reads
+
+If you are reading this from GitHub, you already have everything.
 
 
 ------------------------------------------------------------------
@@ -101,11 +117,11 @@ needs a computer and a sign-up.
 
   4. When it finishes, Render shows you a web address, like:
          https://your-name.onrender.com
-     Write it down. You need it in step 6.
+     Write it down. You need it in section 6.
 
   5. The first visit will ask for a token. Render generates it for you -
      look under the service's "Environment" tab for OPERATOR_TOKEN.
-     Copy that value.
+     Copy that value. It is long; keep it private.
 
 A note on free hosting: free services usually fall asleep when nobody uses
 them, and wake up when you visit. The first tap may take up to a minute.
@@ -130,9 +146,9 @@ This drains battery and stops when Termux is closed. OPTION A is better.
 
 If you have a computer that stays on:
 
-     tar -xzf dist/ai-business-operator.tar.gz
-     cd ai-business-operator
-     ./install.sh
+    tar -xzf dist/ai-business-operator.tar.gz
+    cd ai-business-operator
+    ./install.sh
 
 It prints an address and a token. Keep that computer on, and use its
 address in the app. If you want to reach it from outside your home, that
@@ -140,33 +156,44 @@ needs extra setup (a tunnel or port forwarding) - see DEPLOYMENT.md.
 
 
 ------------------------------------------------------------------
-6. INSTALLING THE APP ON YOUR PHONE
+6. PUTTING THE APP ON YOUR PHONE
 ------------------------------------------------------------------
 
-You need the file: dist/business-operator.apk
+You do NOT need to install an app file. The simplest way, and the one that
+updates itself, is to add the website to your home screen:
 
-  1. Get the file onto your phone. Easiest ways:
-       - open this repository on the phone and download the file, or
-       - email it to yourself, or
-       - send it to yourself on WhatsApp/Telegram, or
-       - connect the phone by USB and copy it across.
+  1. Open your server address (for example https://your-name.onrender.com)
+     in Chrome on the phone.
 
-  2. Tap the file. Android will say it cannot install apps from this
-     source. Tap "Settings" in that message, and allow your browser or
-     file manager to install apps. Go back and tap the file again.
+  2. Tap the three-dot menu, then "Add to Home screen" (on some phones it
+     says "Install app").
 
-  3. Tap "Install". If Play Protect warns you, choose "Install anyway".
-     The warning appears because the app was not downloaded from the
-     Play Store. That is expected for a personal app.
+  3. Launch it from the home screen icon. It opens full-screen, like a
+     normal app.
 
-  4. Open it. It will ask for the server address.
+  4. Sign in with the OPERATOR_TOKEN from section 5.
 
-  5. Type the address from section 5 (for example
-     https://your-name.onrender.com) and tap Connect.
+That is it. It remembers you, so you only sign in once.
 
-  6. Sign in with the OPERATOR_TOKEN from section 5.
+WHAT WORKS OFFLINE: reading all your saved records and the whole interface.
+WHAT DOES NOT: running new tasks. That needs the server. The app says so
+clearly rather than pretending otherwise.
 
-That is it. The app now remembers the address, so you only do this once.
+--- The optional APK (you probably do not need this) --------------
+
+There is also dist/business-operator.apk, a small Android app that is just
+a window onto your server. It does exactly what "Add to Home screen" does.
+Use it only if you prefer an app icon of your own:
+
+  1. Get the file onto your phone (download it from GitHub, or send it to
+     yourself).
+  2. Tap it. Android will warn about installing from this source; allow it
+     in Settings, then tap the file again.
+  3. If Play Protect warns you, choose "Install anyway". That warning is
+     normal for an app that did not come from the Play Store.
+  4. Open it and enter your server address and token.
+
+Your data stays in the phone's browser storage either way.
 
 
 ------------------------------------------------------------------
@@ -176,7 +203,7 @@ That is it. The app now remembers the address, so you only do this once.
 --- HOME (the command centre) -------------------------------------
 
 This is where you start. There is a box at the top for your goal. Type
-what you want investigated, in normal language, and send it.
+what you want done, in normal language, and send it.
 
 Below the box you see the state of things:
      RUNNING      working on it now
@@ -189,9 +216,10 @@ Below the box you see the state of things:
 Each goal becomes a project. Tap one to see:
      - what you asked for
      - the plan it made, step by step
-     - which steps are done and which are next
+     - which steps are done, which are next, and which are waiting on you
      - the finished report, which you can read and download
      - decisions and risks it noticed
+     - any website or files it built
 
 --- ACTIONS (things only you can do) -------------------------------
 
@@ -214,16 +242,15 @@ Everything is saved on the phone itself, as you go. That means:
      - nothing is lost if you close the app
      - you can search your history
 
-There are buttons to export your data to a file and to load it back.
-Use them. See section 9.
-
 --- SETTINGS -------------------------------------------------------
 
      - change the server address
      - choose which AI provider is used
      - set what the assistant is allowed to do
+     - see which outside services are connected (GitHub, Render, and so on)
      - see how much storage you are using
      - export and restore your data
+     - install the app on your home screen
      - sign out
 
 
@@ -236,7 +263,8 @@ On any running task you can:
      PAUSE     stop it for now, keep everything so far
      RESUME    carry on from where it stopped
      CANCEL    abandon it
-     RETRY     try again after a failure
+     RETRY     try again after a failure or after you have fixed
+               whatever it was waiting for
 
 If the server restarts mid-job, work resumes from the last saved point.
 Anything not yet saved is lost - this is stated plainly rather than
@@ -244,7 +272,59 @@ hidden, because it is a real limitation.
 
 
 ------------------------------------------------------------------
-9. YOUR DATA AND BACKUPS (IMPORTANT - PLEASE READ)
+9. "WAITING ON YOU" IS NOT THE SAME AS "FAILED"
+------------------------------------------------------------------
+
+This distinction matters, so it gets its own section.
+
+Some steps need something only you can provide - a password for GitHub, a
+hosting key, or your approval before it does something outside the app.
+
+When that happens the step is marked WAITING ON YOU. It is not a failure.
+The rest of the task still finishes. The project page shows exactly which
+step is held and what it needs.
+
+To finish it:
+  1. Open ACTIONS and read the item. It names the exact switch to flip.
+  2. Add the credential, or turn the tool on in Settings, or approve it.
+  3. Go back to the task and tap RETRY.
+
+A step that is waiting on you is never run behind your back. Anything that
+could cost money or act outside the app stays off until you switch it on.
+
+
+------------------------------------------------------------------
+10. WHAT IT CAN BUILD AND LAUNCH
+------------------------------------------------------------------
+
+Beyond research, it can carry out the "go live" work - but only the parts
+you have connected. If something is not set up, it holds that step and
+tells you what to add.
+
+  Build a website     Works with no setup. It writes a real, runnable site
+                      (pages, search, a contact form, a sitemap) as files.
+
+  Put code on GitHub  Needs a GITHUB_TOKEN. Without it, the step waits.
+
+  Deploy it live      Needs a RENDER_API_KEY. Without it, the step waits.
+
+  Publish a page      Needs a NETLIFY_AUTH_TOKEN or WordPress details.
+
+  Find buyers         Works with no setup. Suggests where your customers
+                      actually are, based on what it found.
+
+  Ad research         Needs a META_ACCESS_TOKEN. Without one it says so.
+
+  Build an ad         Needs Meta details. It ALWAYS creates the ad in the
+                      paused state, so nothing can spend money. Turning it
+                      on is a separate, deliberate act by you.
+
+You can see which services are connected in Settings, under "Connected
+services". Each one shows what it enables and where to get the credential.
+
+
+------------------------------------------------------------------
+11. YOUR DATA AND BACKUPS (IMPORTANT - PLEASE READ)
 ------------------------------------------------------------------
 
 Your records live in the phone's browser storage. That storage is
@@ -253,20 +333,28 @@ runs low on space, or if you clear your browser data.
 
 So, once a week or after anything important:
 
-  1. Open MEMORY, tap EXPORT.
-  2. A file is saved to your phone.
-  3. Move that file somewhere safe - Google Drive, email it to yourself,
+  1. Open SETTINGS and find "Backup, export & restore".
+  2. Optionally type a passphrase to encrypt the file. Do this if your
+     notes are sensitive.
+  3. Tap "Export local backup". A file is saved to your phone.
+  4. Move that file somewhere safe - Google Drive, email it to yourself,
      or copy it to a computer.
 
-To restore: open MEMORY, tap IMPORT, and choose that file.
+To restore: open SETTINGS, tap "Import backup", and choose that file.
+
+If you used a passphrase, you will need it to restore. There is no way to
+recover an encrypted backup without it - that is what makes it safe.
 
 Be honest with yourself about this step. The export only exists once you
 have actually made it. The app will not claim a backup exists if none
 was created.
 
+There is also "Export server copy", which asks the server for what it
+still holds. It is a convenience, not a substitute for the local export.
+
 
 ------------------------------------------------------------------
-10. WHEN SOMETHING GOES WRONG
+12. WHEN SOMETHING GOES WRONG
 ------------------------------------------------------------------
 
 "Connecting..." forever, or the error screen
@@ -283,6 +371,9 @@ A task says FAILED
     - Open the project and read the reason. Usually it is a temporary
       network problem. Tap RETRY.
 
+A task says WAITING ON YOU
+    - That is not an error. See section 9.
+
 The app opens but the page is blank
     - The server is probably not running. Fix that first.
 
@@ -291,9 +382,13 @@ It says no AI provider is available
       busy, the task is saved and you can retry later. It will not
       invent an answer to hide the problem.
 
+A step needs a credential you do not have
+    - Open ACTIONS. The item names the exact variable and where to get
+      it. Until then the step simply waits.
+
 
 ------------------------------------------------------------------
-11. WHAT YOU DO AND DO NOT NEED TO PAY FOR
+13. WHAT YOU DO AND DO NOT NEED TO PAY FOR
 ------------------------------------------------------------------
 
 You do not need to pay for anything to use this.
@@ -301,6 +396,8 @@ You do not need to pay for anything to use this.
   - Hosting: free tiers exist (they sleep when idle).
   - AI: it is set up to work without any paid key.
   - The app: free.
+  - The tools that publish or deploy: free tiers exist, and they stay
+    switched off until you choose to connect them.
 
 If you ever want better quality answers you can add your own paid AI key
 in Settings. That is optional, it is off by default, and it will never
@@ -308,21 +405,21 @@ charge you without you turning it on deliberately.
 
 
 ------------------------------------------------------------------
-12. UPDATING
+14. UPDATING
 ------------------------------------------------------------------
 
 The app on your phone is just a window onto the server, so most changes
-arrive by themselves when the server is updated.
-
-If a new APK is published here, install it over the old one. Your data
-stays put - the app does not wipe your records when it updates.
+arrive by themselves when the server is updated. Just open it again.
 
 To update the server: pull the latest code and restart it. On a free
 host, pushing to GitHub usually triggers the update automatically.
 
+Your records are not wiped when the app updates. That is a rule the app
+follows, not an accident.
+
 
 ------------------------------------------------------------------
-13. HONEST LIMITATIONS
+15. HONEST LIMITATIONS
 ------------------------------------------------------------------
 
 Stated plainly, so nothing surprises you:
@@ -332,20 +429,23 @@ Stated plainly, so nothing surprises you:
   - Browser storage can be cleared by Android. Export regularly.
   - The free AI provider is rate-limited. Busy periods happen.
   - Work not yet saved is lost if the server dies mid-step.
-  - It researches and drafts. It does not trade, buy, or sign anything.
+  - It researches, drafts, and can build and deploy. It does not trade,
+    buy, or sign anything.
   - It can be wrong. Check important numbers before acting on them.
+  - Some research sources need a free key and will say so when they are
+    missing. It will not pretend to have data it does not have.
   - This is a personal tool. Do not share your token or the address
     with people you would not trust with your business notes.
 
 
 ------------------------------------------------------------------
-14. IF YOU ONLY REMEMBER FIVE THINGS
+16. IF YOU ONLY REMEMBER FIVE THINGS
 ------------------------------------------------------------------
 
   1. Set up a server first, or the app has nothing to talk to.
-  2. Install the APK, enter the server address, sign in once.
+  2. Open the address in Chrome and "Add to Home screen". No APK needed.
   3. Type a goal on the HOME screen in plain language.
   4. Check the ACTIONS screen - that is where it needs you.
-  5. Export your data from MEMORY now and then.
+  5. Export your data from SETTINGS now and then.
 
 That is the whole system. Everything else is detail.

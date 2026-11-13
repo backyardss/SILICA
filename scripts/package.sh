@@ -30,6 +30,7 @@ INCLUDE=(
   DEPLOYMENT.md
   Dockerfile
   README.md
+  instructions.txt
   render.yaml
   requirements.txt
   install.sh
