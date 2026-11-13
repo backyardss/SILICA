@@ -68,6 +68,14 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("/service-worker.js").catch(() => {});
+    // When a new worker takes control, reload once so the user is not left on a
+    // stale shell. Guarded by a flag to avoid a reload loop.
+    let reloaded = false;
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (reloaded) return;
+      reloaded = true;
+      location.reload();
+    });
   }
 });
 
