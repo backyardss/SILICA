@@ -39,14 +39,31 @@ fi
 export DATA_DIR="${DATA_DIR:-./data}"
 mkdir -p "$DATA_DIR"
 
+PORT="${PORT:-8000}"
+HOST="${HOST:-0.0.0.0}"
+
+# Single-instance guard. Two supervisors on the same port fight over it and leave
+# a trail of orphaned uvicorn processes, so refuse to start a second one.
+LOCK="${TMPDIR:-/tmp}/ai-operator-${PORT}.lock"
+if [ -f "$LOCK" ]; then
+  other=$(cat "$LOCK" 2>/dev/null || true)
+  if [ -n "$other" ] && kill -0 "$other" 2>/dev/null; then
+    echo "[serve] another supervisor (pid $other) already owns port ${PORT}; exiting."
+    exit 0
+  fi
+  echo "[serve] clearing stale lock for port ${PORT}"
+fi
+echo $$ > "$LOCK"
+trap 'rm -f "$LOCK"' EXIT INT TERM
+
 ONCE=0
 [ "${1:-}" = "--once" ] && ONCE=1
 
 backoff=3
 while true; do
   start=$(date +%s)
-  echo "[serve] $(date -u +%FT%TZ) starting server on ${HOST:-0.0.0.0}:${PORT:-8000}"
-  python3 -m uvicorn app.main:app --host "${HOST:-0.0.0.0}" --port "${PORT:-8000}" \
+  echo "[serve] $(date -u +%FT%TZ) starting server on ${HOST}:${PORT}"
+  python3 -m uvicorn app.main:app --host "${HOST}" --port "${PORT}" \
     --workers 1 --proxy-headers --forwarded-allow-ips='*'
   code=$?
   ran=$(( $(date +%s) - start ))

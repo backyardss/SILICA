@@ -94,3 +94,29 @@ otherwise block-buffered when redirected to a file.
   The bundled "Estimates and assumptions" block is dropped only when the model wrote both.
 - The report tail can stop mid-sentence at the model's token limit.
   `report._trim_incomplete_tail` removes the unfinished last line and notes the cut.
+
+## Process supervision
+
+`serve.sh` is the only supported way to run the backend. It re-installs missing
+dependencies, restarts uvicorn on exit with capped exponential backoff, and holds
+a per-port lock at `${TMPDIR:-/tmp}/ai-operator-<port>.lock`.
+
+Two supervisors on one port fight over it and leave orphaned uvicorn processes.
+The lock prevents a second start: `./serve.sh` prints
+`another supervisor (pid N) already owns port P` and exits 0. A stale lock
+(owner process gone) is cleared automatically. To run more than one instance,
+give each a distinct `PORT` (the lock is per port).
+
+If the public URL returns 502, the container reset almost certainly killed the
+supervisor and wiped pip packages. Start it again with:
+
+    (set -a; . ./.env; set +a; nohup ./serve.sh > /tmp/operator.log 2>&1 &)
+
+Then check `pgrep -af "serve.sh|uvicorn app.main"` shows exactly one of each.
+
+## Service worker caching
+
+`app/static/service-worker.js` is network-first for the shell, cache-first is
+deliberately avoided: a cache-first shell keeps serving an old interface after an
+update. Bump the `CACHE` constant (`operator-shell-vN`) when changing the shell so
+clients drop the old cache on activate. API traffic is never cached.
