@@ -3,10 +3,14 @@
 A private, phone-first AI operator that researches a business question, plans the work,
 runs real tools, writes a sourced report, and keeps a permanent record on your phone.
 
-- **Interface:** an installable Progressive Web App (PWA). No native app, no app store.
+- **Interface:** a native Android app (`dist/business-operator.apk`) plus the same interface as an installable PWA.
 - **Backend:** one FastAPI process that also runs the task worker. One SQLite file.
 - **Cost:** $0 in the default configuration. The default model is a keyless free API.
 - **Memory:** the phone holds the permanent record in IndexedDB. The cloud is a replaceable worker.
+
+New here? Read [`instructions.txt`](instructions.txt) — a plain-English guide to setting up
+and using the app, written for a phone. It covers the server requirement, installing the APK,
+the five screens, backups, and the honest limitations.
 
 Read [`ARCHITECTURE.md`](ARCHITECTURE.md) for the design, the verified platform limits, and why
 this shape was chosen. This file is the operator's manual.
