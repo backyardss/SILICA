@@ -56,14 +56,14 @@ document.addEventListener("DOMContentLoaded", async () => {
   window.addEventListener("offline", onOnline);
 
   try {
-    const s = await API.session();
+    const s = await retrySession();
     if (s.authenticated) {
       await enterApp();
     } else {
       showLogin(s.configured);
     }
   } catch (e) {
-    // Backend unreachable: allow offline reading of local records.
+    // Backend unreachable after retries: allow offline reading of local records.
     showOfflineMode(e);
   }
   if ("serviceWorker" in navigator) {
@@ -85,12 +85,31 @@ function bindGlobal() {
     }
   });
   $$(".nav-btn").forEach((btn) => btn.addEventListener("click", () => switchView(btn.dataset.view)));
+  $$("[data-goto]").forEach((el) => el.addEventListener("click", () => switchView(el.dataset.goto)));
   $("#logout-btn").addEventListener("click", async () => {
     try { await API.logout(); } catch {}
     location.reload();
   });
   $("#sync-now").addEventListener("click", () => syncNow(true));
   $("#global-pause").addEventListener("click", toggleGlobalPause);
+  const retryBtn = $("#retry-connection");
+  if (retryBtn) retryBtn.addEventListener("click", retryConnection);
+}
+
+// Re-check the backend on demand from the offline banner.
+async function retryConnection() {
+  try {
+    const s = await retrySession(2);
+    if (s.authenticated) {
+      await enterApp();
+      toast("Back online", "ok");
+    } else {
+      clearOfflineMode();
+      showLogin(s.configured);
+    }
+  } catch {
+    toast("Still unreachable", "warn");
+  }
 }
 
 function updateOnlineStatus() {
@@ -100,6 +119,30 @@ function updateOnlineStatus() {
   el.className = `net ${state.online ? "online" : "offline"}`;
   el.textContent = state.online ? "Online" : "Offline";
   $("#offline-banner").style.display = state.online ? "none" : "block";
+}
+
+// The backend can be briefly unreachable at boot (cold start, container restart).
+// A single failure is not proof the app is offline, so retry with a short backoff
+// before falling back to offline read-only mode.
+async function retrySession(attempts = 4) {
+  let lastErr;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return await API.session();
+    } catch (e) {
+      lastErr = e;
+      await new Promise((r) => setTimeout(r, 600 * (i + 1)));
+    }
+  }
+  throw lastErr;
+}
+
+function clearOfflineMode() {
+  const banner = $("#offline-banner");
+  if (banner) banner.style.display = "none";
+  const t = $("#offline-text");
+  if (t) t.textContent = "Offline: showing saved records only.";
+  updateOnlineStatus();
 }
 
 function onOnline() {
@@ -125,14 +168,18 @@ function showOfflineMode(err) {
   $("#app").style.display = "flex";
   state.authed = false;
   $("#offline-banner").style.display = "block";
-  $("#offline-banner").textContent =
-    "Offline: showing saved records only. The backend is unreachable, so tasks cannot run.";
+  const t = $("#offline-text");
+  if (t) {
+    t.textContent =
+      "Offline: showing saved records only. The backend is unreachable, so tasks cannot run.";
+  }
   renderAll();
   toast("Backend unreachable - offline read-only mode", "warn", 5000);
 }
 
 async function enterApp() {
   state.authed = true;
+  clearOfflineMode();
   $("#login-screen").style.display = "none";
   $("#app").style.display = "flex";
   await syncNow(false);
@@ -257,12 +304,21 @@ async function loadProjects() {
 }
 
 async function refreshHealth() {
+  const pill = $("#sync-status");
   try {
     const h = await API.health();
-    $("#health").textContent = `v${h.version} · worker ${h.worker.global_paused ? "paused" : "running"}`;
-    $("#global-pause").textContent = h.worker.global_paused ? "Resume worker" : "Pause worker";
-    $("#global-pause").dataset.paused = h.worker.global_paused ? "1" : "0";
-  } catch { $("#health").textContent = "offline"; }
+    if (pill) {
+      pill.textContent = h.worker.global_paused ? "worker paused" : "synced";
+      pill.className = `sync-pill ${h.worker.global_paused ? "warn" : "ok"}`;
+    }
+    const btn = $("#global-pause");
+    if (btn) {
+      btn.textContent = h.worker.global_paused ? "Resume worker" : "Pause worker";
+      btn.dataset.paused = h.worker.global_paused ? "1" : "0";
+    }
+  } catch {
+    if (pill) { pill.textContent = "offline"; pill.className = "sync-pill warn"; }
+  }
 }
 
 async function updateStorageIndicator() {
@@ -310,7 +366,41 @@ async function renderCommandCenter() {
   tasks.sort((a, b) => b.created_at - a.created_at);
   const recent = tasks.slice(0, 12);
   $("#recent-tasks").innerHTML = recent.length ? recent.map(taskRow).join("") :
-    `<p class="muted">No tasks yet. Submit a command above.</p>`;
+    `<p class="muted">No work yet. Describe what you want in the box above.</p>`;
+
+  // Summary tiles: at-a-glance status without navigating menus.
+  const running = tasks.filter((t) =>
+    ["queued", "planning", "running"].includes(t.state)).length;
+  const actions = await DB.all("human_actions");
+  const needing = actions.filter((a) => a.status === "open" || a.status === "in_progress").length;
+  const activeProjects = projects.filter((p) => (p.status || "") !== "archived");
+  const setNum = (id, v) => { const el = $(`#${id}`); if (el) el.textContent = v; };
+  setNum("tile-running", running);
+  setNum("tile-needing", needing);
+  setNum("tile-projects", activeProjects.length);
+
+  const ap = $("#active-projects");
+  if (ap) {
+    const sorted = activeProjects.sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
+    ap.innerHTML = sorted.length ? sorted.map((p) => {
+      const pt = tasks.filter((t) => t.project_id === p.id);
+      const done = pt.filter((t) => t.state === "completed").length;
+      const pct = pt.length ? Math.round((done / pt.length) * 100) : 0;
+      return `<div class="proj-line" data-goto-project="${esc(p.id)}">
+        <div class="grow">
+          <div class="proj-name">${esc(p.name)}</div>
+          <div class="small muted">${pt.length} task${pt.length === 1 ? "" : "s"} · ${done} done</div>
+          <div class="progressbar"><span style="width:${pct}%"></span></div>
+        </div>
+        ${badge(p.status || "active", "")}
+      </div>`;
+    }).join("") : `<p class="muted small">No projects yet. Submit a command to create one.</p>`;
+    $$("[data-goto-project]").forEach((el) => el.onclick = () => {
+      state.activeProjectId = el.dataset.gotoProject;
+      switchView("workspace");
+    });
+  }
+
   bindTaskButtons();
 }
 

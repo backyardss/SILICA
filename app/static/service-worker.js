@@ -1,12 +1,18 @@
-/* Service worker: caches the app shell so the interface opens offline.
+/* Service worker: keeps the app shell available offline without pinning users
+ * to a stale version.
  *
  * What this can and cannot do is stated plainly in the UI:
  *   - CAN: open the app shell and read all previously saved records from
  *          IndexedDB while offline.
  *   - CANNOT: run the autonomous backend. Task execution happens on the
  *          server. Offline, the app queues commands and syncs when back online.
+ *
+ * Strategy is network-first for the shell and navigations: an online user always
+ * gets the current version, and the cache is only a fallback for offline use.
+ * Cache-first here would keep serving an old interface after an update, which is
+ * exactly the failure this avoids.
  */
-const CACHE = "operator-shell-v1";
+const CACHE = "operator-shell-v3";
 const SHELL = [
   "/",
   "/static/css/app.css",
@@ -37,25 +43,20 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(req.url);
 
   // Never cache API traffic; it must be live or fail.
-  if (url.pathname.startsWith("/api/")) {
-    return; // default network behaviour
-  }
-
+  if (url.pathname.startsWith("/api/")) return;
   if (req.method !== "GET") return;
+  if (url.origin !== self.location.origin) return;
 
-  // App shell: cache-first so the UI opens instantly and offline.
+  // Network-first: fresh when online, cache when offline.
   event.respondWith(
-    caches.match(req).then((cached) => {
-      const network = fetch(req)
-        .then((resp) => {
-          if (resp && resp.ok && url.origin === self.location.origin) {
-            const copy = resp.clone();
-            caches.open(CACHE).then((c) => c.put(req, copy));
-          }
-          return resp;
-        })
-        .catch(() => cached || caches.match("/"));
-      return cached || network;
-    })
+    fetch(req)
+      .then((resp) => {
+        if (resp && resp.ok) {
+          const copy = resp.clone();
+          caches.open(CACHE).then((c) => c.put(req, copy));
+        }
+        return resp;
+      })
+      .catch(() => caches.match(req).then((cached) => cached || caches.match("/")))
   );
 });

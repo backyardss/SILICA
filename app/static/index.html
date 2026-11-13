@@ -18,83 +18,131 @@
 <!-- ============ LOGIN ============ -->
 <div id="login-screen" class="login-screen">
   <form id="login-form" class="login-card">
+    <div class="login-mark">◎</div>
     <h1>AI Business Operator</h1>
-    <p class="muted small">Enter the operator token you configured on the server.</p>
-    <input id="token-input" type="password" placeholder="Operator token"
+    <p class="muted small">A private workspace. Sign in to reach your projects, reports and records.</p>
+    <label class="field-label" for="token-input">Operator token</label>
+    <input id="token-input" type="password" placeholder="Paste your operator token"
            autocomplete="current-password" required>
-    <button class="btn primary" type="submit">Sign in</button>
+    <button class="btn primary wide" type="submit">Sign in</button>
     <p id="login-error" class="err-text small"></p>
-    <p class="muted small">The token is exchanged for a session cookie. It is never stored in this page.</p>
+    <details class="login-help">
+      <summary>What is the operator token?</summary>
+      <p class="small muted">It is the password that protects this app. It is generated when the server
+        is set up and saved in the server's <code>.env</code> file as <code>OPERATOR_TOKEN</code>.</p>
+      <p class="small muted">If you started the app with <code>./install.sh</code>, the token was printed
+        on screen when the server first started. To see it again, open a terminal on the server and run:</p>
+      <pre class="preview">grep OPERATOR_TOKEN .env</pre>
+      <p class="small muted">Keep it private: anyone who has it can read your data. It is only ever sent
+        to your own server, and is exchanged for a session cookie.</p>
+    </details>
   </form>
 </div>
 
 <!-- ============ APP ============ -->
 <div id="app" style="display:none">
   <header class="topbar">
-    <div class="brand">Operator</div>
+    <div class="brand-block">
+      <div class="brand">Operator</div>
+      <div class="brand-sub">PERSONAL AI WORKSPACE</div>
+    </div>
     <div class="grow"></div>
-    <span id="health" class="small muted">…</span>
+    <span id="sync-status" class="sync-pill">…</span>
     <span id="net-status" class="net offline">…</span>
     <button id="global-pause" class="btn tiny" data-paused="0">Pause worker</button>
     <button id="logout-btn" class="btn tiny">Sign out</button>
   </header>
 
   <div id="offline-banner" class="offline-banner" style="display:none">
-    Offline: showing saved records only.
+    <span id="offline-text">Offline: showing saved records only.</span>
+    <button id="retry-connection" class="link-btn" type="button">Retry</button>
   </div>
 
   <main id="views">
-    <!-- A. COMMAND CENTRE -->
+    <!-- ============ HOME / COMMAND CENTRE ============ -->
     <section id="view-command" class="view">
-      <div class="card">
-        <h2>Command centre</h2>
+      <div class="hero card">
+        <h2>What should I work on?</h2>
         <form id="command-form">
           <textarea id="command-input" rows="3"
-            placeholder="e.g. Investigate whether starting a small clothing business is worthwhile"></textarea>
+            placeholder="Research a business, build a website, analyse a market…"></textarea>
           <div class="row gap wrap">
-            <select id="kind-select">
+            <select id="kind-select" aria-label="Work type">
               <option value="general">General</option>
               <option value="business_investigation">Business investigation</option>
               <option value="research">Research</option>
               <option value="development">Development</option>
               <option value="marketing">Marketing</option>
             </select>
-            <select id="project-select">
-              <option value="">+ New project from this command</option>
-            </select>
+            <select id="project-select" aria-label="Project"></select>
           </div>
           <div class="row gap wrap">
-            <button class="btn primary" type="submit">Submit command</button>
+            <button class="btn primary grow" type="submit">Start work</button>
             <button class="btn" type="button" id="preview-btn">Preview plan</button>
           </div>
         </form>
         <div id="preview-card" class="preview-card" style="display:none">
-          <h3>Planned steps (not executed)</h3>
+          <h3>Planned steps <span class="muted small">— preview only, nothing has run</span></h3>
           <div id="preview-body"></div>
         </div>
       </div>
 
+      <div class="tiles">
+        <button class="tile" data-goto="workspace">
+          <span class="tile-num" id="tile-running">0</span>
+          <span class="tile-label">Running tasks</span>
+        </button>
+        <button class="tile" data-goto="actions">
+          <span class="tile-num warn-text" id="tile-needing">0</span>
+          <span class="tile-label">Need your action</span>
+        </button>
+        <button class="tile" data-goto="workspace">
+          <span class="tile-num" id="tile-projects">0</span>
+          <span class="tile-label">Active projects</span>
+        </button>
+      </div>
+
       <div class="card">
-        <div class="row"><h3 class="grow">Recent tasks</h3>
+        <div class="row"><h3 class="grow">Active projects</h3>
+          <span class="small muted">tap to open</span></div>
+        <div id="active-projects"></div>
+      </div>
+
+      <div class="card">
+        <div class="row"><h3 class="grow">Recent work</h3>
           <span id="storage-indicator" class="small muted"></span></div>
         <div id="recent-tasks"></div>
       </div>
     </section>
 
-    <!-- B. PROJECT WORKSPACE -->
+    <!-- ============ PROJECTS & TASKS ============ -->
     <section id="view-workspace" class="view" style="display:none">
       <div class="card">
-        <h2>Project workspace</h2>
-        <select id="ws-project-select"></select>
+        <div class="row gap wrap">
+          <h2 class="grow">Projects</h2>
+          <select id="ws-project-select"></select>
+        </div>
       </div>
       <div id="workspace-body"></div>
     </section>
 
-    <!-- C. ACTIVITY LEDGER -->
+    <!-- ============ HUMAN-ACTION QUEUE ============ -->
+    <section id="view-actions" class="view" style="display:none">
+      <div class="card">
+        <h2>Human-action queue</h2>
+        <p id="actions-summary" class="muted small"></p>
+        <p class="muted small">Only the work the agent cannot safely finish alone. It keeps going on
+          independent tasks while these wait for you.</p>
+      </div>
+      <div id="actions-body"></div>
+    </section>
+
+    <!-- ============ MEMORY / ACTIVITY LEDGER ============ -->
     <section id="view-ledger" class="view" style="display:none">
       <div class="card">
-        <h2>Activity ledger</h2>
-        <p class="muted small">Every tool call, source, outcome, error, retry and approval, as recorded.</p>
+        <h2>Memory &amp; activity</h2>
+        <p class="muted small">Every tool call, source, outcome, error, retry and approval, as recorded.
+          Saved on this device so it is readable offline.</p>
         <div class="row gap wrap">
           <input id="ledger-filter" class="grow" placeholder="Search events…">
           <select id="ledger-level">
@@ -108,28 +156,18 @@
       <div id="ledger-body"></div>
     </section>
 
-    <!-- D. HUMAN-ACTION QUEUE -->
-    <section id="view-actions" class="view" style="display:none">
-      <div class="card">
-        <h2>Human-action queue</h2>
-        <p id="actions-summary" class="muted small"></p>
-        <p class="muted small">The agent keeps working on independent tasks while these wait for you.</p>
-      </div>
-      <div id="actions-body"></div>
-    </section>
-
-    <!-- E. SETTINGS -->
+    <!-- ============ SETTINGS ============ -->
     <section id="view-settings" class="view" style="display:none">
       <div id="settings-body"></div>
     </section>
   </main>
 
   <nav class="nav">
-    <button class="nav-btn active" data-view="command">Command</button>
-    <button class="nav-btn" data-view="workspace">Project</button>
-    <button class="nav-btn" data-view="ledger">Ledger</button>
-    <button class="nav-btn" data-view="actions">Actions</button>
-    <button class="nav-btn" data-view="settings">Settings</button>
+    <button class="nav-btn active" data-view="command"><span class="nav-ico">⌂</span>Home</button>
+    <button class="nav-btn" data-view="workspace"><span class="nav-ico">▦</span>Projects</button>
+    <button class="nav-btn" data-view="actions"><span class="nav-ico">✋</span>Actions</button>
+    <button class="nav-btn" data-view="ledger"><span class="nav-ico">▤</span>Memory</button>
+    <button class="nav-btn" data-view="settings"><span class="nav-ico">⚙</span>Settings</button>
   </nav>
 </div>
 

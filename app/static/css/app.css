@@ -129,3 +129,45 @@ details summary { cursor: pointer; color: var(--muted); }
   .form-grid { grid-template-columns: 1fr 1fr; }
   .nav-btn { font-size: 0.82rem; }
 }
+
+/* ---------- mission-control additions ---------- */
+.login-mark { font-size: 2rem; color: var(--accent); text-align: center; margin-bottom: 4px; }
+.login-card h1 { text-align: center; }
+.field-label { display: block; font-size: 0.8rem; color: var(--muted); margin-top: 10px;
+  text-transform: uppercase; letter-spacing: 0.04em; }
+.btn.wide { width: 100%; }
+.link-btn { background: none; border: none; color: inherit; text-decoration: underline;
+  font: inherit; font-weight: 700; cursor: pointer; margin-left: 8px; }
+.login-help { margin-top: 14px; }
+.login-help summary { color: var(--accent-2); }
+
+.brand-block { display: flex; flex-direction: column; line-height: 1.1; }
+.brand-sub { font-size: 0.6rem; letter-spacing: 0.12em; color: var(--muted); font-weight: 600; }
+.sync-pill { font-size: 0.68rem; padding: 2px 8px; border-radius: 999px; font-weight: 700;
+  background: var(--panel-2); color: var(--muted); border: 1px solid var(--line); white-space: nowrap; }
+.sync-pill.ok { color: var(--ok); border-color: #1c5a45; }
+.sync-pill.warn { color: var(--warn); border-color: #5b4a1a; }
+
+.hero { background: linear-gradient(160deg, #16203a 0%, #141a2e 60%); }
+.hero h2 { font-size: 1.35rem; }
+.hero textarea { min-height: 76px; }
+
+.tiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 12px; }
+.tile { display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+  padding: 12px 10px; cursor: pointer; color: var(--text); font: inherit; text-align: left; }
+.tile:active { transform: translateY(1px); }
+.tile-num { font-size: 1.5rem; font-weight: 800; color: var(--accent); line-height: 1; }
+.tile-num.warn-text { color: var(--warn); }
+.tile-label { font-size: 0.7rem; color: var(--muted); font-weight: 600; }
+
+.proj-line { display: flex; align-items: center; gap: 8px; padding: 9px 0;
+  border-top: 1px solid var(--line); cursor: pointer; }
+.proj-line:first-child { border-top: none; }
+.proj-name { font-weight: 600; }
+.progressbar { height: 5px; background: var(--panel-2); border-radius: 999px; overflow: hidden;
+  margin: 6px 0; }
+.progressbar > span { display: block; height: 100%; background: var(--accent); }
+
+.section-label { font-size: 0.68rem; letter-spacing: 0.1em; text-transform: uppercase;
+  color: var(--muted); font-weight: 700; margin: 14px 2px 6px; }
