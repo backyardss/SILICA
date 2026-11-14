@@ -41,6 +41,9 @@ Rules:
   tool marked `effects: True` is allowed when the command requests it; the system
   pauses for the operator's approval before it runs, so proposing it is safe. Never
   propose such a step on your own initiative when the command does not ask for it.
+- Taking money IN is allowed when the operator asks to sell something or accept
+  orders. The operator's UPI details are already stored; embed them in a generated
+  site rather than asking for them again. Never invent a UPI ID, price, or payee.
 - The final step should write a report with `write_file`.
 """
 
@@ -376,15 +379,22 @@ def web_build_plan(command: str, subject: str) -> list[dict[str, Any]]:
              ],
          },
          "depends_on": [0], "criteria": "A runnable FastAPI + SQLite app is written."},
+        {"title": "Verify the built site by running it",
+         "tool": "verify_artifact",
+         "args": {"path": "webapp", "repair": True},
+         "depends_on": [6],
+         "criteria": ("The app boots and the order flow passes its checks, after automatic "
+                      "repair of any recognised fault. Required: a site that fails is not "
+                      "pushed or deployed.")},
         {"title": "Push the site to GitHub",
          "tool": "push_to_github",
          "args": {"source_dir": "webapp", "repo_name": "{{SLUG}}", "private": True},
-         "optional": True, "depends_on": [6],
+         "optional": True, "depends_on": [7],
          "criteria": "Repository contains the site, or a credential action is queued."},
         {"title": "Deploy the site live",
          "tool": "deploy_render",
          "args": {"repo": "{{SLUG}}", "name": "{{SLUG}}", "runtime": "python"},
-         "optional": True, "depends_on": [7],
+         "optional": True, "depends_on": [8],
          "criteria": "A live URL is returned, or a credential action is queued."},
         {"title": "Write the launch report",
          "tool": "write_file",

@@ -887,3 +887,1052 @@ def test_disabled_effectful_tool_is_held_not_run():
     # Every held step must name what to do about it.
     titles = {a["title"] for a in store.list_human_actions(project_id=p["id"])}
     assert any("push_to_github" in x for x in titles), titles
+
+
+# ==================== UPI payments (money in only) ====================
+
+def test_upi_id_validation_accepts_and_rejects():
+    from app.payments import validate_upi_id
+    for good in ["name@okhdfcbank", "a.b-c_1@ybl", "shop@paytm"]:
+        ok, err = validate_upi_id(good)
+        assert ok, (good, err)
+    for bad in ["", "noatsign", "name@", "@bank", "name @bank", "name@bank/path",
+                "name@bank?x=1", "http://name@bank"]:
+        ok, _ = validate_upi_id(bad)
+        assert not ok, f"should reject: {bad!r}"
+
+
+def test_upi_uri_is_wellformed_and_escapes():
+    from app.payments import upi_payment_uri
+    uri = upi_payment_uri("shop@okhdfcbank", "Anshul's Shop", 249.5, "Order ORD-1", "INR")
+    assert uri.startswith("upi://pay?")
+    assert "pa=shop%40okhdfcbank" in uri          # @ must be percent-encoded
+    assert "am=249.50" in uri                     # two decimals
+    assert "cu=INR" in uri
+    # A bad UPI ID must raise rather than produce a malformed link.
+    try:
+        upi_payment_uri("bad id")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected ValueError for an invalid UPI ID")
+
+
+def test_payment_store_setup_change_and_password_gate():
+    _, store, _, _ = _fresh()
+    from app.payments import PaymentStore
+    ps = PaymentStore(store.db)
+
+    assert not ps.is_configured()
+    # First-time setup.
+    ok, msg = ps.set_credentials("shop@okhdfcbank", "hunter2secret", "Anshul's Shop")
+    assert ok, msg
+    assert ps.is_configured()
+
+    # The public status must never reveal the full UPI ID or any hash.
+    pub = ps.public_status()
+    assert "shop@okhdfcbank" not in json.dumps(pub)
+    assert "password_hash" not in pub and "salt" not in pub
+    assert pub["upi_id_masked"].endswith("@okhdfcbank")
+
+    # A second setup attempt is refused; changes need the password.
+    ok, msg = ps.set_credentials("other@ybl", "anotherpassword")
+    assert not ok, "second setup must be refused"
+
+    # Wrong password cannot redirect money.
+    ok, msg = ps.change("wrong-password", upi_id="attacker@ybl")
+    assert not ok and "incorrect" in msg
+    assert ps.export_for_backup()["upi_id"] == "shop@okhdfcbank"
+
+    # Correct password changes the UPI ID.
+    ok, msg = ps.change("hunter2secret", upi_id="newshop@ybl")
+    assert ok, msg
+    assert ps.export_for_backup()["upi_id"] == "newshop@ybl"
+
+    # Changing the password requires the current one, and the new one works.
+    ok, _ = ps.change("hunter2secret", new_password="thirdpassword")
+    assert ok
+    assert ps.verify_password("thirdpassword")
+    assert not ps.verify_password("hunter2secret")
+
+
+def test_payment_store_rejects_short_password_and_bad_upi():
+    _, store, _, _ = _fresh()
+    from app.payments import PaymentStore
+    ps = PaymentStore(store.db)
+    ok, msg = ps.set_credentials("shop@okhdfcbank", "123")
+    assert not ok and "6 characters" in msg
+    ok, msg = ps.set_credentials("not-a-upi", "longenough1")
+    assert not ok and "name@bank" in msg
+    assert not ps.is_configured()
+
+
+def test_qr_svg_is_real_svg_and_offline():
+    from app.payments import qr_svg, upi_payment_uri
+    svg = qr_svg(upi_payment_uri("shop@okhdfcbank", "Shop", 10.0))
+    assert svg, "segno should produce an SVG"
+    assert svg.lstrip().startswith("<svg")
+    assert "</svg>" in svg
+    # No third-party request: the operator's UPI ID must not be sent anywhere.
+    assert "http" not in svg.replace("http://www.w3.org", "")
+
+
+def test_build_web_app_embeds_payment_when_configured():
+    s, store, reg, _ = _fresh()
+    from app.payments import PaymentStore
+    PaymentStore(store.db).set_credentials("shop@okhdfcbank", "hunter2secret", "Anshul's Shop")
+
+    tool = reg.get("build_web_app")
+    ctx = ToolContext("p", "t", "s", str(s.data_dir), s, store=store)
+    r = asyncio.run(tool.execute({
+        "title": "Linen Shirts", "path": "shop1",
+        "products": [{"name": "Linen Shirt", "description": "Cool linen.", "price": 1499,
+                      "currency": "INR"}],
+    }, ctx))
+    assert r.ok, r.error
+    assert r.output["payments"]["embedded"] is True
+    assert r.output["payments"]["status"] == "embedded from saved UPI details"
+    root = __import__("pathlib").Path(s.data_dir) / "workspaces" / "p" / "shop1"
+    main_py = (root / "app" / "main.py").read_text()
+    assert 'UPI_ID = "shop@okhdfcbank"' in main_py      # embedded, not a placeholder
+    assert "__UPI_ID__" not in main_py
+    assert "@app.post(\"/order\")" in main_py
+    assert "@app.get(\"/pay/{reference}\"" in main_py
+    assert (root / "templates" / "pay.html").exists()
+
+
+def test_build_web_app_without_upi_generates_safe_pay_page():
+    s, store, reg, _ = _fresh()
+    tool = reg.get("build_web_app")
+    ctx = ToolContext("p", "t", "s", str(s.data_dir), s, store=store)
+    r = asyncio.run(tool.execute({
+        "title": "No Pay Shop", "path": "shop2",
+        "products": [{"name": "Thing", "price": 5, "currency": "INR"}],
+    }, ctx))
+    assert r.ok, r.error
+    assert r.output["payments"]["embedded"] is False
+    assert r.output["payments"]["status"] == "not configured"
+    root = __import__("pathlib").Path(s.data_dir) / "workspaces" / "p" / "shop2"
+    main_py = (root / "app" / "main.py").read_text()
+    assert 'UPI_ID = ""' in main_py
+
+
+def test_build_web_app_accept_payments_false_disables():
+    s, store, reg, _ = _fresh()
+    from app.payments import PaymentStore
+    PaymentStore(store.db).set_credentials("shop@okhdfcbank", "hunter2secret")
+    tool = reg.get("build_web_app")
+    ctx = ToolContext("p", "t", "s", str(s.data_dir), s, store=store)
+    r = asyncio.run(tool.execute({
+        "title": "Opted Out", "path": "shop3", "accept_payments": False,
+        "products": [{"name": "Thing", "price": 5, "currency": "INR"}],
+    }, ctx))
+    assert r.ok, r.error
+    assert r.output["payments"]["embedded"] is False
+    assert r.output["payments"]["status"] == "disabled by request"
+
+
+def test_build_web_app_escapes_quotes_in_title_and_payee():
+    """A quote or angle bracket must not break the generated Python or inject HTML."""
+    import ast
+    s, store, reg, _ = _fresh()
+    from app.payments import PaymentStore
+    PaymentStore(store.db).set_credentials("shop@okhdfcbank", "hunter2secret",
+                                           'O\'Brien "Best" <Shop>')
+    tool = reg.get("build_web_app")
+    ctx = ToolContext("p", "t", "s", str(s.data_dir), s, store=store)
+    r = asyncio.run(tool.execute({
+        "title": 'Anshul\'s "Linen" <Shirts>', "path": "esc",
+        "products": [{"name": "Shirt", "price": 10, "currency": "INR"}]}, ctx))
+    assert r.ok, r.error
+    root = __import__("pathlib").Path(s.data_dir) / "workspaces" / "p" / "esc"
+    main_py = (root / "app" / "main.py").read_text()
+    ast.parse(main_py)  # must be valid Python
+    assert 'PAYEE_NAME = "O\'Brien \\"Best\\" <Shop>"' in main_py
+    # Title lands in HTML literals; it must be escaped, not raw.
+    base = (root / "templates" / "base.html").read_text()
+    assert "<Shirts>" not in base
+    assert "&lt;Shirts&gt;" in base
+    # The payee reaches HTML only as a Jinja variable (autoescaped at render),
+    # so no placeholder may survive into any generated file.
+    for f in ("app/main.py", "templates/base.html", "templates/pay.html"):
+        text = (root / f).read_text()
+        assert "__PAYEE_NAME__" not in text, f
+        assert "__TITLE__" not in text, f
+        assert "__UPI_ID__" not in text, f
+
+
+def test_generated_order_price_is_not_buyer_controllable():
+    """The catalogue price is authoritative; the form cannot set the amount."""
+    s, store, reg, _ = _fresh()
+    tool = reg.get("build_web_app")
+    ctx = ToolContext("p", "t", "s", str(s.data_dir), s, store=store)
+    r = asyncio.run(tool.execute({
+        "title": "Shop", "path": "price",
+        "products": [{"name": "Linen Shirt", "price": 1499, "currency": "INR"}]}, ctx))
+    assert r.ok, r.error
+    main_py = (__import__("pathlib").Path(s.data_dir) / "workspaces" / "p"
+               / "price" / "app" / "main.py").read_text()
+    # The price must come from the products table, and the buyer's field is gone.
+    assert "SELECT name,price FROM products WHERE slug=?" in main_py
+    assert "def _clean_amount" in main_py
+    assert 'name="amount"' not in main_py
+    assert "unknown product" in main_py
+
+
+def test_clean_amount_rejects_bad_values():
+    """The generated _clean_amount must neutralise tampered and malformed input."""
+    import re as _re
+    from app.tools.webapp import MAIN_PY
+    ns: dict = {}
+    m = _re.search(r"def _clean_amount.*?return round\(min\(value, 100_000_000\.0\), 2\)",
+                   MAIN_PY, _re.S)
+    assert m, "expected _clean_amount in the generated template"
+    src = "import math\n" + m.group(0)
+    exec(src, ns)  # noqa: S102 - exercising our own generated helper
+    clean = ns["_clean_amount"]
+    assert clean("1499") == 1499.0
+    assert clean("1") == 1.0
+    for bad in ["-500", "nan", "inf", "-inf", "abc", "", None]:
+        assert clean(bad) == 0.0, bad
+    assert clean("1e308") == 100_000_000.0
+
+
+# ---------------------------------------------------------------------------
+# Artifact verification and self-repair (app/verify.py)
+# ---------------------------------------------------------------------------
+
+def _build_site(s, store, path="webapp", price=1499.0):
+    """Generate a real shop with the build tool and return its root."""
+    from app.tools.webapp import ToolBuildWebApp
+    ctx = ToolContext("p", "t", "s", str(s.data_dir), s, store=store)
+    r = asyncio.run(ToolBuildWebApp().execute(
+        {"title": "Shop", "path": path,
+         "products": [{"name": "Linen Shirt", "price": price, "currency": "INR"}]}, ctx))
+    assert r.ok, r.error
+    return __import__("pathlib").Path(r.output["root"])
+
+
+def test_verifier_passes_a_correct_generated_site():
+    s, store, reg, _ = _fresh()
+    from app.verify import verify_fastapi_shop
+    root = _build_site(s, store)
+    report = verify_fastapi_shop(root)
+    assert report.ok, report.summary()
+    names = {c.name for c in report.checks}
+    assert "order price is not buyer-controllable" in names
+    assert "malformed input does not crash" in names
+
+
+def test_verifier_catches_buyer_controlled_price():
+    """The verifier must fail a site that trusts the buyer's posted amount."""
+    s, store, reg, _ = _fresh()
+    from app.verify import verify_fastapi_shop
+    root = _build_site(s, store)
+    main_py = root / "app" / "main.py"
+    text = main_py.read_text()
+    text = text.replace('         _clean_amount(row["price"]), "INR",',
+                        '         _clean_amount(amount), "INR",')
+    text = text.replace(
+        'def order(product_slug: str = Form(""), item: str = Form(""),\n'
+        '          customer_name: str = Form(""),',
+        'def order(product_slug: str = Form(""), item: str = Form(""),\n'
+        '          amount: float = Form(0.0), customer_name: str = Form(""),')
+    main_py.write_text(text)
+    report = verify_fastapi_shop(root)
+    assert not report.ok
+    assert any(c.name == "order price is not buyer-controllable" for c in report.failures())
+
+
+def test_verifier_catches_syntax_error_from_unescaped_quote():
+    s, store, reg, _ = _fresh()
+    from app.verify import verify_fastapi_shop
+    root = _build_site(s, store)
+    main_py = root / "app" / "main.py"
+    text = main_py.read_text()
+    text = text.replace('PAYEE_NAME = ""', 'PAYEE_NAME = "O\'Brien "Best""')
+    main_py.write_text(text)
+    report = verify_fastapi_shop(root)
+    assert not report.ok
+    assert any(c.name == "parses as Python" for c in report.failures())
+
+
+def test_verify_and_repair_heals_a_buyer_controlled_price():
+    """The loop fixes the price bug on its own, with no model and no human."""
+    s, store, reg, _ = _fresh()
+    from app.verify import verify_and_repair
+    root = _build_site(s, store)
+    main_py = root / "app" / "main.py"
+    text = main_py.read_text()
+    text = text.replace('         _clean_amount(row["price"]), "INR",',
+                        '         _clean_amount(amount), "INR",')
+    text = text.replace(
+        'def order(product_slug: str = Form(""), item: str = Form(""),\n'
+        '          customer_name: str = Form(""),',
+        'def order(product_slug: str = Form(""), item: str = Form(""),\n'
+        '          amount: float = Form(0.0), customer_name: str = Form(""),')
+    main_py.write_text(text)
+    outcome = verify_and_repair(root)
+    assert outcome.ok, outcome.error
+    assert any(r.changed and r.rule == "price-from-catalogue" for r in outcome.repairs)
+    # The repair must have written a file that passes on its own.
+    from app.verify import verify_fastapi_shop
+    assert verify_fastapi_shop(root).ok
+
+
+def test_verify_and_repair_heals_a_syntax_error():
+    s, store, reg, _ = _fresh()
+    from app.verify import verify_and_repair
+    root = _build_site(s, store)
+    main_py = root / "app" / "main.py"
+    text = main_py.read_text()
+    text = text.replace('PAYEE_NAME = ""', 'PAYEE_NAME = "O\'Brien "Best""')
+    main_py.write_text(text)
+    outcome = verify_and_repair(root)
+    assert outcome.ok, outcome.error
+    assert any(r.changed and r.rule == "requote-string-literals" for r in outcome.repairs)
+
+
+def test_verify_and_repair_gives_up_bounded():
+    """An unrecognised failure must stop after the round limit, not loop forever."""
+    s, store, reg, _ = _fresh()
+    from app.verify import verify_and_repair, VerifyReport, Check
+    root = _build_site(s, store)
+    calls = {"n": 0}
+
+    def verify():
+        calls["n"] += 1
+        return VerifyReport(target=str(root), ok=False,
+                            checks=[Check("always fails", False, "nope")])
+
+    def repair(report):
+        return []  # no rule applies
+
+    outcome = verify_and_repair(root, verify=verify, repair=repair, max_rounds=3)
+    assert not outcome.ok
+    assert calls["n"] == 1  # no repair applied, so no pointless re-verify
+
+
+def test_verifier_runs_a_broad_check_suite():
+    """The verifier covers structure, pages, orders, SEO and payments, not just one path."""
+    s, store, reg, _ = _fresh()
+    from app.verify import verify_fastapi_shop
+    report = verify_fastapi_shop(_build_site(s, store))
+    assert report.ok, report.summary()
+    groups = {c.group for c in report.checks}
+    assert {"structure", "syntax", "import", "core", "pages", "seo", "payments"} <= groups
+    assert len(report.checks) >= 20, len(report.checks)
+
+
+def test_verifier_detects_each_bug_class():
+    """Every injected fault must be caught, and the loop must fix it unaided."""
+    s, store, reg, _ = _fresh()
+    from app.verify import verify_and_repair, verify_fastapi_shop
+
+    def mutate_price(root):
+        mp = root / "app" / "main.py"
+        t = mp.read_text().replace('_clean_amount(row["price"]), "INR",',
+                                   '_clean_amount(amount), "INR",')
+        t = t.replace('def order(product_slug: str = Form(""), item: str = Form(""),',
+                      'def order(product_slug: str = Form(""), item: str = Form(""),\n'
+                      '          amount: float = Form(0.0),')
+        mp.write_text(t)
+
+    def mutate_unknown(root):
+        mp = root / "app" / "main.py"
+        mp.write_text(mp.read_text().replace(
+            '    if row is None:\n        conn.close()\n'
+            '        raise HTTPException(status_code=400, detail="unknown product")\n', ""))
+
+    def mutate_health(root):
+        mp = root / "app" / "main.py"
+        mp.write_text(mp.read_text().replace('return {"ok": True}', 'return {"ok": False}'))
+
+    def delete_template(root):
+        (root / "templates" / "pay.html").unlink()
+
+    def empty_products(root):
+        (root / "data" / "products.json").write_text("")
+
+    def corrupt_products(root):
+        (root / "data" / "products.json").write_text("{not json")
+
+    def remove_sitemap(root):
+        mp = root / "app" / "main.py"
+        mp.write_text(mp.read_text().replace('@app.get("/sitemap.xml")',
+                                             '@app.get("/sitemap-gone.xml")'))
+
+    def break_main(root):
+        (root / "app" / "main.py").write_text("this is not python (")
+
+    def delete_render_yaml(root):
+        (root / "render.yaml").unlink()
+
+    mutators = [mutate_price, mutate_unknown, mutate_health, delete_template,
+                empty_products, corrupt_products, remove_sitemap, break_main,
+                delete_render_yaml]
+    for mutate in mutators:
+        s, store, reg, _ = _fresh()
+        root = _build_site(s, store)
+        mutate(root)
+        assert not verify_fastapi_shop(root).ok, f"{mutate.__name__} was not detected"
+        outcome = verify_and_repair(root)
+        assert outcome.ok, f"{mutate.__name__} was not repaired: {outcome.error}"
+        assert verify_fastapi_shop(root).ok, f"{mutate.__name__} still fails after repair"
+
+
+def test_repair_escalates_to_the_model_for_a_novel_fault():
+    """When no rule applies and regeneration is refused, the model is asked and its patch applied."""
+    s, store, reg, _ = _fresh()
+    from app.verify import verify_and_repair_async, verify_fastapi_shop
+    root = _build_site(s, store)
+    main_py = root / "app" / "main.py"
+    good_main = main_py.read_text()
+    good_products = (root / "data" / "products.json").read_text()
+    # A novel fault, plus destroyed provenance and catalogue, so the only way
+    # back is the model.
+    main_py.write_text(good_main.replace('def health() -> dict:\n    return {"ok": True}',
+                                         'def health() -> dict:\n    return {"status": "up"}'))
+    (root / ".silica" / "spec.json").unlink()
+    (root / "store.db").unlink(missing_ok=True)
+    (root / "data" / "products.json").write_text("{corrupt")
+    assert not verify_fastapi_shop(root).ok
+
+    class StubComp:
+        def __init__(self, text):
+            self.text = text
+            self.provider = "stub"
+
+    class StubGateway:
+        async def complete(self, messages, **kw):
+            payload = {"files": {"app/main.py": good_main,
+                                 "data/products.json": good_products}}
+            return StubComp("```json\n" + __import__("json").dumps(payload) + "\n```")
+
+    outcome = asyncio.run(verify_and_repair_async(root, gateway=StubGateway()))
+    assert outcome.ok, outcome.error
+    assert any(r.changed and r.rule == "model-patch" for r in outcome.repairs)
+
+
+def test_model_patch_is_validated_before_it_is_applied():
+    """A model patch that is unsafe, invalid, or a no-op must be rejected."""
+    from app.verify import _apply_model_patch
+    import pathlib as _pl
+    root = _pl.Path(tempfile.mkdtemp(prefix="patch_"))
+    (root / "app").mkdir()
+    (root / "app" / "main.py").write_text("x = 1\n")
+
+    assert not _apply_model_patch(root, '{"files": {"../../etc/passwd": "x"}}', "s").changed
+    assert not _apply_model_patch(root, '{"files": {"etc/passwd": "x"}}', "s").changed
+    assert not _apply_model_patch(root, '{"files": {"app/main.py": "def b(: pass"}}', "s").changed
+    assert not _apply_model_patch(root, '{"files": {"data/products.json": "{n"}}', "s").changed
+    assert not _apply_model_patch(root, '{"files": {"app/main.py": "x = 1\\n"}}', "s").changed
+    assert not _apply_model_patch(root, "not json at all", "s").changed
+    # A valid patch is applied.
+    assert _apply_model_patch(root, '{"files": {"app/main.py": "x = 2\\n"}}', "s").changed
+    assert (root / "app" / "main.py").read_text() == "x = 2\n"
+
+
+def test_regeneration_preserves_the_catalogue():
+    """Regenerating from templates must not lose or invent products."""
+    s, store, reg, _ = _fresh()
+    from app.verify import _regenerate_site, verify_fastapi_shop
+    import json as _json
+    root = _build_site(s, store)
+    before = _json.loads((root / "data" / "products.json").read_text())
+    # Corrupt a template file; regeneration should restore it.
+    (root / "templates" / "index.html").write_text("<html>broken</html>")
+    rep = _regenerate_site(root)
+    assert rep.changed
+    after = _json.loads((root / "data" / "products.json").read_text())
+    assert [p["name"] for p in after] == [p["name"] for p in before]
+    assert verify_fastapi_shop(root).ok
+
+
+def test_repair_refuses_to_regenerate_without_a_catalogue():
+    """If the products cannot be recovered, regeneration must not wipe the site."""
+    s, store, reg, _ = _fresh()
+    from app.verify import _regenerate_site
+    root = _build_site(s, store)
+    (root / "data" / "products.json").write_text("{corrupt")
+    (root / ".silica" / "spec.json").unlink()
+    (root / "store.db").unlink(missing_ok=True)
+    rep = _regenerate_site(root)
+    assert not rep.changed
+    assert "no products" in rep.detail.lower()
+
+
+# ---------------------------------------------------------------------------
+# Step self-repair: diagnose a failed step and fix it, not just retry blindly
+# ---------------------------------------------------------------------------
+
+def test_classify_failure_categories():
+    from app.recovery import classify_failure
+    known = ["search_web", "calc"]
+    assert classify_failure(tool="ghost", error="", known_tools=known).category == "unknown-tool"
+    assert classify_failure(tool="search_web", error="HTTP 429 too many requests",
+                            known_tools=known).category == "transient"
+    assert classify_failure(tool="search_web", error="request timed out",
+                            known_tools=known).retryable
+    d = classify_failure(tool="calc", error="'expressions' is required",
+                         known_tools=known)
+    assert d.category == "bad-args" and d.repairable
+    assert classify_failure(tool="calc", error="boom", known_tools=known).category == "tool-error"
+
+
+def test_validate_repair_rejects_bad_proposals():
+    from app.recovery import validate_repair
+    reg = Registry()
+    # unknown tool
+    assert validate_repair({"tool": "nope", "args": {}}, reg)[2]
+    # args not an object
+    assert validate_repair({"tool": "calc", "args": "x"}, reg)[2]
+    # schema violation (calc needs `expressions`)
+    assert validate_repair({"tool": "calc", "args": {}}, reg)[2]
+    # a valid proposal passes
+    tool, args, err = validate_repair(
+        {"tool": "calc", "args": {"expressions": {"a": "1+1"}}}, reg)
+    assert not err and tool == "calc" and args["expressions"]["a"] == "1+1"
+
+
+def test_orchestrator_repairs_a_step_with_bad_arguments():
+    """A step whose args are rejected is corrected by the model and re-run for real."""
+    from app.orchestrator import Orchestrator
+    s, store, reg, _ = _fresh()
+    s.max_step_repairs = 2
+
+    class RepairGateway:
+        async def complete(self, messages, **kw):
+            class C:
+                text = ('{"tool": "calc", "args": {"expressions": {"gross": "(45-18)"}}, '
+                        '"reason": "use a valid expression map"}')
+                provider = "stub"
+            return C()
+
+    orch = Orchestrator(s, store, reg, RepairGateway())
+    p = store.create_project("P", "")
+    t = orch.submit(p["id"], "cmd")
+    # `expressions` must be a mapping; a bare string fails validation.
+    store.create_steps(t["id"], [{"title": "compute", "tool": "calc",
+                                  "args": {"expressions": "nope"}, "depends_on": []}])
+    store.update_task(t["id"], plan_json='[{"title": "pre", "tool": "calc", "args": {}}]')  # plan already chosen; skip re-planning
+    store.set_task_state(t["id"], "running")
+    asyncio.run(orch.run_task(t["id"]))
+
+    step = store.list_steps(t["id"])[0]
+    assert step["status"] == "done", step
+    assert step["output"]["output"]["results"]["gross"] == 27.0
+    kinds = {e["kind"] for e in store.list_events()}
+    assert "step.diagnosed" in kinds and "step.repaired" in kinds
+    # No human action was queued: the app fixed it itself.
+    assert not store.list_human_actions()
+
+
+def test_orchestrator_substitutes_an_unknown_tool():
+    """A step naming a tool that does not exist is re-pointed at a real one."""
+    from app.orchestrator import Orchestrator
+    s, store, reg, _ = _fresh()
+
+    class RepairGateway:
+        async def complete(self, messages, **kw):
+            class C:
+                text = ('{"tool": "calc", "args": {"expressions": {"x": "2*21"}}, '
+                        '"reason": "calc is the arithmetic tool"}')
+                provider = "stub"
+            return C()
+
+    orch = Orchestrator(s, store, reg, RepairGateway())
+    p = store.create_project("P", "")
+    t = orch.submit(p["id"], "cmd")
+    store.create_steps(t["id"], [{"title": "sum", "tool": "arithmetic_tool",
+                                  "args": {}, "depends_on": []}])
+    store.update_task(t["id"], plan_json='[{"title": "pre", "tool": "calc", "args": {}}]')
+    store.set_task_state(t["id"], "running")
+    asyncio.run(orch.run_task(t["id"]))
+    step = store.list_steps(t["id"])[0]
+    assert step["status"] == "done", step
+    assert step["tool"] == "calc"
+    assert step["output"]["output"]["results"]["x"] == 42.0
+
+
+def test_orchestrator_queues_a_diagnosed_action_when_repair_fails():
+    """If no repair works, the operator gets one action that says what was tried."""
+    from app.orchestrator import Orchestrator
+    s, store, reg, _ = _fresh()
+    s.max_step_repairs = 1
+
+    class BadGateway:
+        async def complete(self, messages, **kw):
+            raise RuntimeError("model unavailable")
+
+    orch = Orchestrator(s, store, reg, BadGateway())
+    p = store.create_project("P", "")
+    t = orch.submit(p["id"], "cmd")
+    store.create_steps(t["id"], [{"title": "compute", "tool": "calc",
+                                  "args": {"expressions": "nope"}, "depends_on": []}])
+    store.update_task(t["id"], plan_json='[{"title": "pre", "tool": "calc", "args": {}}]')
+    store.set_task_state(t["id"], "running")
+    asyncio.run(orch.run_task(t["id"]))
+
+    step = store.list_steps(t["id"])[0]
+    assert step["status"] == "failed"
+    assert step["output"]["diagnosis"]["category"] == "bad-args"
+    actions = [a for a in store.list_human_actions()
+               if "could not be completed automatically" in a["title"]]
+    assert len(actions) == 1
+    assert "Diagnosis" in actions[0]["description"]
+    assert "What was tried" in actions[0]["description"]
+    # The task is still failed (a required step failed), not silently "done".
+    assert store.get_task(t["id"])["state"] == "failed"
+
+
+def test_transient_failure_is_retried_and_can_succeed():
+    """A tool that fails transiently once is retried, and the retry can pass."""
+    from app.orchestrator import Orchestrator
+    s, store, reg, _ = _fresh()
+    from app.tools.base import Tool, ToolResult
+
+    class FlakyTool(Tool):
+        name = "flaky"
+        description = "fails once with a 503, then succeeds"
+        input_schema = {"type": "object", "properties": {}}
+
+        def __init__(self):
+            self.calls = 0
+
+        async def run(self, args, ctx):
+            self.calls += 1
+            if self.calls == 1:
+                return ToolResult(ok=False, error="HTTP 503 service temporarily unavailable",
+                                  summary="flaky failed")
+            return ToolResult(ok=True, output={"ok": True}, summary="flaky ok")
+
+    reg._tools["flaky"] = FlakyTool()
+    orch = Orchestrator(s, store, reg, None)
+    p = store.create_project("P", "")
+    t = orch.submit(p["id"], "cmd")
+    store.create_steps(t["id"], [{"title": "flaky step", "tool": "flaky",
+                                  "args": {}, "depends_on": []}])
+    store.update_task(t["id"], plan_json='[{"title": "pre", "tool": "calc", "args": {}}]')
+    store.set_task_state(t["id"], "running")
+    asyncio.run(orch.run_task(t["id"]))
+    step = store.list_steps(t["id"])[0]
+    assert step["status"] == "done", step
+    assert any(e["kind"] == "step.repair" for e in store.list_events())
+
+
+def test_step_repair_is_bounded():
+    """A permanently broken step stops after the repair budget, not forever."""
+    from app.orchestrator import Orchestrator
+    s, store, reg, _ = _fresh()
+    s.max_step_repairs = 2
+    calls = {"n": 0}
+
+    class LoopGateway:
+        async def complete(self, messages, **kw):
+            calls["n"] += 1
+            class C:
+                # Always returns the same bad args, so it never actually fixes anything.
+                text = '{"tool": "calc", "args": {"expressions": "still-nope"}}'
+                provider = "stub"
+            return C()
+
+    orch = Orchestrator(s, store, reg, LoopGateway())
+    p = store.create_project("P", "")
+    t = orch.submit(p["id"], "cmd")
+    store.create_steps(t["id"], [{"title": "compute", "tool": "calc",
+                                  "args": {"expressions": "nope"}, "depends_on": []}])
+    store.update_task(t["id"], plan_json='[{"title": "pre", "tool": "calc", "args": {}}]')
+    store.set_task_state(t["id"], "running")
+    asyncio.run(orch.run_task(t["id"]))
+    step = store.list_steps(t["id"])[0]
+    assert step["status"] == "failed"
+    # The model was consulted at most max_step_repairs times, not in a loop.
+    assert calls["n"] <= s.max_step_repairs, calls["n"]
+
+
+def test_permanently_flaky_tool_does_not_loop():
+    """A tool that always fails transiently is retried once, then the step fails."""
+    from app.orchestrator import Orchestrator
+    s, store, reg, _ = _fresh()
+    from app.tools.base import Tool, ToolResult
+
+    class AlwaysFlaky(Tool):
+        name = "always_flaky"
+        description = "always fails with a 503"
+        input_schema = {"type": "object", "properties": {}}
+
+        def __init__(self):
+            self.calls = 0
+
+        async def run(self, args, ctx):
+            self.calls += 1
+            return ToolResult(ok=False, error="HTTP 503 service unavailable", summary="flaky")
+
+    tool = AlwaysFlaky()
+    reg._tools["always_flaky"] = tool
+    orch = Orchestrator(s, store, reg, None)
+    p = store.create_project("P", "")
+    t = orch.submit(p["id"], "cmd")
+    store.create_steps(t["id"], [{"title": "flaky", "tool": "always_flaky",
+                                  "args": {}, "depends_on": []}])
+    store.update_task(t["id"], plan_json='[{"title": "pre", "tool": "calc", "args": {}}]')
+    store.set_task_state(t["id"], "running")
+    asyncio.run(orch.run_task(t["id"]))
+    step = store.list_steps(t["id"])[0]
+    assert step["status"] == "failed", step
+    # Bounded: the step ran a small, fixed number of times, not forever.
+    assert tool.calls <= 3, tool.calls
+
+
+# ---------------------------------------------------------------------------
+# Watchdog: scheduled verify-and-repair sweep
+# ---------------------------------------------------------------------------
+
+def test_watchdog_repairs_a_regression_after_a_clean_build():
+    """A site that breaks after a clean build is caught and repaired on a tick."""
+    from app.watchdog import Watchdog
+    s, store, reg, gw = _fresh()
+    root = _build_site(s, store)
+    wd = Watchdog(s, store, gw)
+    first = wd.tick()
+    assert first["results"][0]["ok"], first
+    assert wd.state.repaired == 0
+
+    # Break the price handling the way a careless edit would.
+    main_py = root / "app" / "main.py"
+    text = main_py.read_text().replace(
+        '         _clean_amount(row["price"]), "INR",',
+        '         _clean_amount(amount), "INR",')
+    main_py.write_text(text)
+
+    second = wd.tick()
+    assert second["results"][0]["ok"], second
+    assert "price-from-catalogue" in second["results"][0]["repairs"]
+    assert wd.state.repaired == 1
+    assert any(e["kind"] == "watchdog.repaired" for e in store.list_events())
+
+
+def test_watchdog_skips_unchanged_healthy_artifacts():
+    from app.watchdog import Watchdog
+    s, store, reg, gw = _fresh()
+    _build_site(s, store)
+    wd = Watchdog(s, store, gw)
+    wd.tick()
+    checked_after_first = wd.state.checked
+    wd.tick()
+    assert wd.state.checked == checked_after_first  # no re-run of a clean site
+
+
+def test_watchdog_queues_one_action_for_an_unrepairable_site():
+    """A fault the whole ladder cannot fix yields one action, not one per tick."""
+    from app.watchdog import Watchdog
+
+    class DeadGateway:
+        """Stands in for 'no model reachable', so escalation cannot help."""
+        async def complete(self, *a, **k):
+            raise RuntimeError("provider unavailable")
+
+    s, store, reg, _ = _fresh()
+    root = _build_site(s, store)
+    # Destroy the catalogue AND the provenance, and remove the database the
+    # recovery path would fall back to. Now no rule applies, regeneration is
+    # refused (it would lose the products), and the model is unreachable.
+    (root / "data" / "products.json").write_text("{corrupt")
+    (root / ".silica" / "spec.json").unlink()
+    (root / "store.db").unlink(missing_ok=True)
+
+    wd = Watchdog(s, store, DeadGateway())
+    wd.tick()
+    wd.tick()  # a second failing tick must not duplicate the action
+    actions = [a for a in store.list_human_actions()
+               if a["title"] == "A generated site is failing its checks"]
+    assert len(actions) == 1
+    assert wd.state.failed >= 1
+
+
+# ==================== running brief + reactive loop ====================
+def test_brief_summarises_the_durable_record():
+    """The brief carries the goal, sources, computed numbers and open actions."""
+    from app.brief import build_brief
+    s, store, reg, _ = _fresh()
+    p = store.create_project("Clothing", "investigate")
+    t = store.create_task(p["id"], "Investigate a small clothing business",
+                          kind="business_investigation")
+    steps = store.create_steps(t["id"], [
+        {"title": "Search demand", "tool": "search_web", "args": {"query": "x"},
+         "depends_on": []},
+        {"title": "Compute margin", "tool": "calc", "args": {"expressions": {"m": "1"}},
+         "depends_on": []},
+    ])
+    store.update_step(steps[0]["id"], status="done")
+    store.update_step(steps[1]["id"], status="failed", error="invalid arguments")
+    store.add_finding(p["id"], t["id"], title="Apparel report", url="https://example.org/a",
+                      claim="demand grows")
+    store.emit(p["id"], t["id"], steps[1]["id"], "step.result", tool="calc",
+               summary="calc", data={"output": {"results": {"m": 60.0}}})
+    store.add_human_action(p["id"], task_id=t["id"], title="Confirm supplier price",
+                           next_step="Email the supplier")
+    brief = build_brief(store, store.get_task(t["id"]))
+    assert "Investigate a small clothing business" in brief
+    assert "https://example.org/a" in brief
+    assert "calc.results" in brief and "60.0" in brief
+    assert "Confirm supplier price" in brief
+    assert "FAILED" in brief
+
+
+def test_brief_is_bounded():
+    """A large record does not produce an unbounded prompt."""
+    from app.brief import MAX_BRIEF_CHARS, build_brief
+    s, store, reg, _ = _fresh()
+    p = store.create_project("P", "")
+    t = store.create_task(p["id"], "goal " + "x" * 5000)
+    for i in range(200):
+        store.add_finding(p["id"], t["id"], title=f"Source {i}" * 20,
+                          url=f"https://example.org/{i}", claim="c" * 500)
+    brief = build_brief(store, store.get_task(t["id"]))
+    assert len(brief) <= MAX_BRIEF_CHARS + 40  # + the truncation marker
+
+
+def test_reactive_insert_appends_validated_steps_only():
+    """A proposed step with an unknown tool is dropped; a valid one is added."""
+    from app.reactive import decide
+    s, store, reg, _ = _fresh()
+    s.reactive = True
+    p = store.create_project("P", "")
+    t = store.create_task(p["id"], "goal")
+    store.create_steps(t["id"], [{"title": "a", "tool": "calc",
+                                  "args": {"expressions": {"x": "1"}}, "depends_on": []}])
+
+    class GW:
+        def __init__(self, payload):
+            self.payload = payload
+
+        async def complete_json(self, messages, **kw):
+            class C:
+                text = ""
+                provider = "stub"
+                model = "stub"
+            return self.payload, C()
+
+    perms = {x.name: x.default_enabled for x in reg.all()}
+    task = store.get_task(t["id"])
+    r = asyncio.run(decide(store, task, reg, perms,
+                           GW({"action": "insert", "steps": [
+                               {"title": "bad", "tool": "does_not_exist", "args": {}},
+                               {"title": "good", "tool": "calc",
+                                "args": {"expressions": {"y": "2"}}}]}), s))
+    assert r.action == "insert"
+    assert [x["tool"] for x in r.steps] == ["calc"]
+    created = store.append_steps(t["id"], r.steps)
+    # Appended after the existing step, so idx continues rather than restarting.
+    assert created[0]["idx"] == 1
+
+
+def test_reactive_drops_a_step_with_bad_arguments():
+    """Argument validation is the tool's own, not the model's word."""
+    from app.reactive import decide
+    s, store, reg, _ = _fresh()
+    s.reactive = True
+    p = store.create_project("P", "")
+    t = store.create_task(p["id"], "goal")
+    store.create_steps(t["id"], [{"title": "a", "tool": "calc",
+                                  "args": {"expressions": {"x": "1"}}, "depends_on": []}])
+
+    class GW:
+        async def complete_json(self, messages, **kw):
+            class C:
+                text = ""
+                provider = "stub"
+                model = "stub"
+            return {"action": "insert", "steps": [
+                {"title": "bad args", "tool": "calc",
+                 "args": {"expressions": "not-a-mapping"}}]}, C()
+
+    perms = {x.name: x.default_enabled for x in reg.all()}
+    r = asyncio.run(decide(store, store.get_task(t["id"]), reg, perms, GW(), s))
+    # Nothing valid survived, so the loop falls back to leaving the plan alone.
+    assert r.action == "continue"
+    assert r.source == "fallback"
+
+
+def test_reactive_stop_finishes_the_task_and_skips_the_rest():
+    """A stop decision skips the un-run steps so the task ends cleanly."""
+    from app.orchestrator import Orchestrator
+    s, store, reg, _ = _fresh()
+    s.reactive = True
+    s.max_react_steps = 4
+
+    class StopGW:
+        async def complete(self, messages, **kw):
+            class C:
+                text = '{"action": "stop", "reason": "evidence already answers the goal"}'
+                provider = "stub"
+            return C()
+
+        async def complete_json(self, messages, **kw):
+            class C:
+                text = ""
+                provider = "stub"
+                model = "stub"
+            return {"action": "stop", "reason": "evidence already answers the goal"}, C()
+
+    orch = Orchestrator(s, store, reg, StopGW())
+    p = store.create_project("P", "")
+    t = orch.submit(p["id"], "cmd")
+    store.create_steps(t["id"], [
+        {"title": "compute", "tool": "calc", "args": {"expressions": {"x": "2*21"}},
+         "depends_on": []},
+        {"title": "later", "tool": "calc", "args": {"expressions": {"y": "1"}},
+         "depends_on": []},
+    ])
+    store.update_task(t["id"], plan_json='[{"title": "pre", "tool": "calc", "args": {}}]')
+    store.set_task_state(t["id"], "running")
+    asyncio.run(orch.run_task(t["id"]))
+
+    steps = store.list_steps(t["id"])
+    assert steps[0]["status"] == "done"
+    assert steps[1]["status"] == "skipped"
+    assert store.get_task(t["id"])["state"] == "completed"
+    assert any(e["kind"] == "task.react" for e in store.list_events())
+
+
+def test_reactive_revise_replaces_pending_steps():
+    """Revise drops the un-run plan and installs the replacement."""
+    from app.orchestrator import Orchestrator
+    s, store, reg, _ = _fresh()
+    s.reactive = True
+
+    class ReviseGW:
+        def __init__(self):
+            self.n = 0
+
+        async def complete_json(self, messages, **kw):
+            class C:
+                text = ""
+                provider = "stub"
+                model = "stub"
+            self.n += 1
+            if self.n == 1:
+                return {"action": "revise", "reason": "the remaining step is wrong",
+                        "steps": [{"title": "corrected", "tool": "calc",
+                                   "args": {"expressions": {"z": "3*3"}}}]}, C()
+            return {"action": "continue"}, C()
+
+    orch = Orchestrator(s, store, reg, ReviseGW())
+    p = store.create_project("P", "")
+    t = orch.submit(p["id"], "cmd")
+    store.create_steps(t["id"], [
+        {"title": "first", "tool": "calc", "args": {"expressions": {"x": "1"}},
+         "depends_on": []},
+        {"title": "wrong", "tool": "calc", "args": {"expressions": {"bad": "nope"}},
+         "depends_on": []},
+    ])
+    store.update_task(t["id"], plan_json='[{"title": "pre", "tool": "calc", "args": {}}]')
+    store.set_task_state(t["id"], "running")
+    asyncio.run(orch.run_task(t["id"]))
+
+    titles = [s2["title"] for s2 in store.list_steps(t["id"])]
+    assert "wrong" not in titles
+    assert "corrected" in titles
+    kinds = {e["kind"] for e in store.list_events()}
+    assert "task.react" in kinds
+
+
+def test_reactive_is_off_by_default():
+    """With the setting off, no reaction call is made at all."""
+    from app.reactive import decide
+    s, store, reg, _ = _fresh()
+    s.reactive = False
+    p = store.create_project("P", "")
+    t = store.create_task(p["id"], "goal")
+    store.create_steps(t["id"], [{"title": "a", "tool": "calc",
+                                  "args": {"expressions": {"x": "1"}}, "depends_on": []}])
+
+    class Boom:
+        async def complete_json(self, *a, **k):
+            raise AssertionError("the model must not be called when reactive is off")
+
+    perms = {x.name: x.default_enabled for x in reg.all()}
+    r = asyncio.run(decide(store, store.get_task(t["id"]), reg, perms, Boom(), s))
+    assert r.action == "continue"
+    assert r.source == "disabled"
+
+
+def test_reactive_model_failure_leaves_the_plan_alone():
+    """An unreachable model is a normal state: continue, do not fabricate."""
+    from app.reactive import decide
+    s, store, reg, _ = _fresh()
+    s.reactive = True
+    p = store.create_project("P", "")
+    t = store.create_task(p["id"], "goal")
+    store.create_steps(t["id"], [{"title": "a", "tool": "calc",
+                                  "args": {"expressions": {"x": "1"}}, "depends_on": []}])
+
+    class Down:
+        async def complete_json(self, *a, **k):
+            raise RuntimeError("provider unavailable")
+
+    perms = {x.name: x.default_enabled for x in reg.all()}
+    r = asyncio.run(decide(store, store.get_task(t["id"]), reg, perms, Down(), s))
+    assert r.action == "continue"
+    assert r.source == "fallback"
+
+
+def test_new_free_providers_are_in_the_pool_when_keyed():
+    """Cerebras, GitHub Models and Mistral join the pool once a key is set."""
+    s, store, reg, gw = _fresh()
+    names = {p.name for p in gw.providers()}
+    assert "cerebras" not in names and "mistral" not in names and "github" not in names
+    s.cerebras_api_key = "k"
+    s.mistral_api_key = "k"
+    s.github_models_token = "k"
+    names2 = {p.name for p in gw.providers()}
+    assert {"cerebras", "mistral", "github"} <= names2
+
+
+def test_cheap_tier_prefers_keyless_providers():
+    """The cheap tier orders keyless providers first, without dropping others."""
+    s, store, reg, gw = _fresh()
+    s.groq_api_key = "k"
+    strong = [p.name for p in gw.providers()]
+    cheap = [p.name for p in gw._order_for_tier(gw.providers(), "cheap")]
+    assert cheap[0] == "pollinations"      # keyless first
+    assert "groq" in cheap                 # still reachable
+    assert strong[0] == "groq"             # strong tier keeps quality order
+
+
+def test_reactive_dedupes_a_repeated_insert():
+    """A model that keeps proposing the same step must not grow the plan."""
+    from app.orchestrator import Orchestrator
+    s, store, reg, _ = _fresh()
+    s.reactive = True
+
+    class RepeatGW:
+        async def complete_json(self, messages, **kw):
+            class C:
+                text = ""
+                provider = "stub"
+                model = "stub"
+            return {"action": "insert", "steps": [
+                {"title": "same idea", "tool": "calc",
+                 "args": {"expressions": {"k": "7"}}}]}, C()
+
+    orch = Orchestrator(s, store, reg, RepeatGW())
+    p = store.create_project("P", "")
+    t = orch.submit(p["id"], "cmd")
+    store.create_steps(t["id"], [
+        {"title": "first", "tool": "calc", "args": {"expressions": {"x": "1"}},
+         "depends_on": []},
+        {"title": "second", "tool": "calc", "args": {"expressions": {"y": "2"}},
+         "depends_on": []},
+        {"title": "third", "tool": "calc", "args": {"expressions": {"z": "3"}},
+         "depends_on": []},
+    ])
+    store.update_task(t["id"], plan_json='[{"title": "pre", "tool": "calc", "args": {}}]')
+    store.set_task_state(t["id"], "running")
+    asyncio.run(orch.run_task(t["id"]))
+
+    # The identical proposal is added at most once, no matter how often it fires.
+    same = [x for x in store.list_steps(t["id"]) if x["title"] == "same idea"]
+    assert len(same) == 1, [x["title"] for x in store.list_steps(t["id"])]

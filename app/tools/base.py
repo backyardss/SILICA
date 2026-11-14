@@ -55,6 +55,16 @@ class Tool:
     tested: bool = False
     requires_credentials: list[str] = []
 
+    # Tools that write an artifact the app can check by running it declare the
+    # kind here (e.g. "fastapi_shop") and return its root from artifact_root.
+    # The orchestrator then verifies and, if needed, repairs it before the step
+    # is allowed to count as done. Empty means "nothing to verify by running".
+    artifact_kind: str = ""
+
+    def artifact_root(self, args: dict[str, Any], ctx: "ToolContext") -> Any:
+        """Return the directory of the generated artifact, or None."""
+        return None
+
     def descriptor(self) -> dict[str, Any]:
         return {
             "name": self.name, "description": self.description,

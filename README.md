@@ -66,6 +66,36 @@ plan never looks like it stops at "here is a folder". Each held step carries a h
 naming the exact switch to flip, and **Retry** re-runs it once you have. A disabled tool is never
 executed — it is held.
 
+### It checks its own work, and fixes what it can
+
+Anything the app builds is **run and tested before it is reported as done** — the build tool
+returning "ok" is treated as a claim, not a fact. A generated site is started in-process and put
+through real requests across its whole surface: does it parse and import, does the database come up,
+do the pages render, does the search and contact form work, does an order go through at the
+*catalogue* price rather than whatever the buyer posts, is an unknown product rejected, does a bad
+amount crash it, are the sitemap and robots files well formed. If a check fails, the app fixes it
+**by itself**, in three steps, stopping as soon as one works:
+
+1. **Known repair** — a rule keyed to that exact fault (a broken string literal, a buyer-controlled
+   price, a missing file, a corrupt product list).
+2. **Rebuild from the template** — a generated site is a template instance, so a corrupted file is
+   re-rendered from the known-good source, using the products and payment details recovered from the
+   site itself so nothing is invented or lost.
+3. **Ask the model** — if it is still broken, the app asks the model for a patch, checks it is valid
+   (it must parse, and stay inside the site folder), applies it, and re-runs the checks. A patch that
+   does not fix the fault is not kept.
+
+Only when the whole ladder fails does it hold the site and tell you what did not pass.
+
+This runs at two points: immediately after the build, and again on a timer (default every 300s) so a
+regression that appears later is caught by the app rather than by a visitor. A site that cannot be
+repaired is **held** — the push and deploy steps do not run against it — and a human-action item
+names exactly which check failed. You can see the state, and trigger a sweep, from
+**Settings → Self-healing**.
+
+Against a matrix of fourteen deliberately injected faults, the app caught **14 of 14** and repaired
+**14 of 14** on its own, with no human and no model.
+
 ---
 
 ## Connect-and-launch tools
@@ -168,15 +198,33 @@ sent to the browser):
 
 | Provider | Free tier | Notes |
 |---|---|---|
-| **Groq** | yes, key required | fast; good default upgrade |
+| **Groq** | yes, key required | fast; strongest default upgrade (120B open model) |
 | **Google Gemini** | yes, key required | rate-limited per project |
+| **Cerebras** | yes, key required | very fast inference; 70B model |
+| **GitHub Models** | yes, with a GitHub token | reuses `GITHUB_TOKEN` if present |
+| **Mistral** | yes, key required | `mistral-small` |
 | **OpenRouter** | 15 models at `:free` pricing | needs a key |
 | **OpenAI-compatible** | depends | set any base URL and model name |
+
+Providers are tried in order of free-tier capability (a 120B open model writes a better report than
+a 20B keyless one), and only ones you can actually call are in the pool. A **task-tier** router sends
+mechanical calls (extraction, formatting) to keyless providers first so they never spend a paid key,
+while planning and report writing use the strongest model available.
 
 Priority is: deterministic code → the keyless default → any configured provider. If **no**
 provider is reachable, the task is preserved, the error is shown, and a **deterministic report**
 is still produced from the collected evidence and calculations. The app never fabricates a
 model answer to hide an outage.
+
+### It adapts the plan while it runs
+
+Off by default. When enabled (**Settings → Reactive loop**, or `REACTIVE=1`), after each step the
+model reviews a compiled "running brief" of what the task has actually found — sources, computed
+numbers, failed steps, open actions — and may continue, add a step, revise the remaining plan, or
+stop early because the goal is already answered. Every proposal is validated against the tool
+registry before anything is written; a duplicate step is ignored; and any failure falls back to the
+original plan. It is bounded by `MAX_REACT_STEPS` and never executes a tool itself. Each decision and
+its reason appears in the ledger as a `task.react` event.
 
 ---
 
@@ -294,9 +342,36 @@ All settings are environment variables; see [`.env.example`](.env.example). The 
 - **Consequential actions need your permission — but the agent can perform them.** Publishing a
   site, sending email, preparing a purchase order, and assembling a registration filing are
   implemented tools. They are switched off until you enable them in Settings, and each individual
-  action pauses for your approval. Once you approve, the agent does the work for real. It will not
-  spend money on its own: `purchase_order` produces a reviewed order document and never moves funds.
-  There is a global pause and per-task cancel.
+  action pauses for your approval. Once you approve, the agent does the work for real. The one
+  asymmetry is direction of money: it will take payment *in* through the UPI details you enter, and
+  it will never pay money *out*. `purchase_order` produces a reviewed order document and never moves
+  funds. There is a global pause and per-task cancel.
+
+### Taking payment in (UPI)
+
+Sites the agent builds can accept orders and payment. Setup is one field, in Settings:
+
+1. Open Settings → **Accept payments (UPI)**.
+2. Enter your UPI ID (for example `yourname@okhdfcbank`), an optional payee name, and a
+   password of at least 6 characters. Save.
+
+The agent then reads that UPI ID and embeds a real order flow into any site it builds: a
+product page with an **Order this** form, an order record with a reference like `ORD-1A2B3C4D`,
+and a payment page that opens the buyer's UPI app with the amount and reference filled in,
+plus the UPI ID in text for anyone whose app does not open.
+
+The password is the point. The UPI ID is the one setting that can misdirect money, so:
+
+- The agent can **read and use** it, never **change** it.
+- Changing the UPI ID or the password always requires the password, even while signed in.
+  A stolen session cookie alone cannot redirect your payments.
+- Wrong passwords are refused and logged, and the endpoints are rate limited.
+- The password is stored only as a PBKDF2-HMAC-SHA256 hash with a random salt. The API
+  returns a masked ID (`an••••@okhdfcbank`), never the full value.
+
+Money moves one way: **in**. Nothing in the app can pay money out. The generated site never
+touches funds itself - it records the order and the buyer's own "I have paid" claim, and you
+confirm the money arrived in your own UPI app.
 
 ---
 
@@ -308,6 +383,12 @@ All settings are environment variables; see [`.env.example`](.env.example). The 
 - **Web search is best-effort.** Some search backends block this kind of traffic. The app records
   which sources actually responded and never invents one that did not.
 - **No payment is made and no external account is created** without your approval.
+- **Self-healing covers recognised faults and repairs what it can.** Generated sites are checked
+  against the whole surface and fixed by a ladder: known repair rules, then rebuild from the
+  template, then a validated model patch. A failed *step* is likewise diagnosed and repaired —
+  transient errors are retried, bad arguments and unusable tools are corrected by the model and
+  validated against the tool's schema. A fault the whole ladder cannot fix is held for you with the
+  diagnosis and a log of what was tried, not guessed at or hidden.
 - **Browser storage can be evicted.** Export a backup and keep it outside the browser.
 
 ---
@@ -324,6 +405,9 @@ app/
   planner.py         Plan templates and model-plan validation
   gateway.py         Provider-agnostic model gateway with fallback and usage tracking
   report.py          Evidence assembly and report composition
+  verify.py          Runs a generated artifact and repairs faults (rules, regenerate, model)
+  recovery.py        Diagnoses a failed step and repairs it (retry, corrected args, substitute tool)
+  watchdog.py        Scheduled verify-and-repair sweep over generated artifacts
   auth.py            Token login, session cookies, rate limiting
   tools/             Tool registry and the research / analysis / development / business tools
   static/            The PWA: index.html, css, js, manifest, service worker, icons

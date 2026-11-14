@@ -104,7 +104,7 @@ class ToolRunTests(Tool):
         "properties": {"command": {"type": "string"}, "timeout": {"type": "integer"}},
         "required": ["command"],
     }
-    timeout = 120
+    timeout = 300
     environment = "sandboxed_subprocess"
     tested = True
 
@@ -118,7 +118,13 @@ class ToolRunTests(Tool):
                 return ToolResult(ok=False, error="command blocked by safety filter",
                                   summary="run_tests: blocked command")
         root = _workspace(ctx)
-        timeout = min(int(args.get("timeout", 60)), 120)
+        # The ceiling is configurable (SANDBOX_COMMAND_TIMEOUT) because building a
+        # project or installing a dependency legitimately needs more than the
+        # default tool timeout. It stays bounded so a runaway command cannot hang
+        # the worker, and the command still runs inside the project workspace with
+        # a restricted environment.
+        ceiling = int(getattr(ctx.settings, "sandbox_command_timeout", 300) or 300)
+        timeout = min(int(args.get("timeout", 60)), ceiling)
         env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "HOME": str(root), "PYTHONPATH": str(root),

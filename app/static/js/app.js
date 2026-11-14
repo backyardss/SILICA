@@ -747,6 +747,20 @@ async function renderSettings() {
   }
   const lastSync = await DB.getMeta("last_sync", null);
 
+  // Watchdog status is fetched live so the card reflects the running backend.
+  API.watchdog().then((w) => {
+    const el = $("#watchdog-status");
+    if (!el) return;
+    el.textContent = w.enabled
+      ? `${w.running ? "Running" : "Stopped"} · every ${Math.round(w.interval_seconds)}s · ` +
+        `${w.ticks} check(s), ${w.artifacts_checked} site(s) checked, ` +
+        `${w.artifacts_repaired} repaired, ${w.artifacts_failed} failed.`
+      : "Disabled. Set WATCHDOG_ENABLED=true to turn self-healing back on.";
+  }).catch(() => {
+    const el = $("#watchdog-status");
+    if (el) el.textContent = "Status unavailable (offline or signed out).";
+  });
+
   root.innerHTML = `
     <div class="card">
       <h3>Model providers</h3>
@@ -759,6 +773,9 @@ async function renderSettings() {
         <div class="form-grid">
           <input id="sec-groq" placeholder="Groq API key" autocomplete="off">
           <input id="sec-gemini" placeholder="Gemini API key" autocomplete="off">
+          <input id="sec-cerebras" placeholder="Cerebras API key" autocomplete="off">
+          <input id="sec-github" placeholder="GitHub Models token" autocomplete="off">
+          <input id="sec-mistral" placeholder="Mistral API key" autocomplete="off">
           <input id="sec-openrouter" placeholder="OpenRouter API key" autocomplete="off">
           <input id="sec-openai" placeholder="OpenAI API key" autocomplete="off">
           <input id="sec-baseurl" placeholder="Custom OpenAI-compatible base URL">
@@ -769,6 +786,29 @@ async function renderSettings() {
         <button class="btn" id="probe-model">Test model</button>
         <pre id="probe-result" class="preview"></pre>
       </details>
+    </div>
+
+    <div class="card">
+      <h3>Reactive loop (adaptive execution)</h3>
+      <p class="small muted">When on, the model reviews a brief of what the task has found after each
+        step and may add a step, revise the remaining plan, or stop early. Every proposal is validated
+        against the tool registry before anything runs; duplicates are ignored; failures fall back to the
+        original plan. It costs one model call per step, so it is off by default.</p>
+      <label class="row"><input type="checkbox" id="pref-reactive"
+        ${s && s.preferences && s.preferences.reactive ? "checked" : ""}> <span>Enable the reactive loop</span></label>
+      <button class="btn" id="save-reactive">Save</button>
+      <span id="reactive-result" class="small muted"></span>
+    </div>
+
+    <div class="card">
+      <h3>Self-healing (verify &amp; repair)</h3>
+      <p class="small muted">Generated sites are run and checked automatically — once right after they are
+        built, and again on a timer. When a check fails, the app fixes it by itself: it applies a known
+        repair, or rebuilds the file from its template, and re-runs the checks. If it still cannot fix it,
+        it asks the model for a patch and applies it only if it is valid. A site the whole ladder cannot
+        fix is held and you are asked to review it.</p>
+      <div id="watchdog-status" class="small muted">Checking…</div>
+      <button class="btn" id="watchdog-run">Run a check now</button>
     </div>
 
     <div class="card">
@@ -787,6 +827,16 @@ async function renderSettings() {
         run ads. Each service is off until its credential is present on the server. The agent never
         sees the value — only whether it exists.</p>
       <div id="connector-list"><p class="muted small">Loading…</p></div>
+    </div>
+
+    <div class="card" id="payments-card">
+      <h3>Accept payments (UPI)</h3>
+      <p class="small muted">Enter your UPI ID once. The agent can then read it to embed a
+        payment inlet and order form in any site it builds. It can <strong>use</strong> this
+        detail but never <strong>change</strong> it: editing the UPI ID or password always
+        asks for the password below, even while you are signed in. Money can only come
+        <strong>in</strong> through this — nothing here can pay money out.</p>
+      <div id="payments-body"><p class="muted small">Loading…</p></div>
     </div>
 
     <div class="card">
@@ -846,6 +896,7 @@ async function renderSettings() {
     </div>`;
 
   bindSettings(s);
+  renderPayments();
   loadTools();
   loadConnectors();
 }
@@ -897,11 +948,90 @@ async function loadConnectors() {
   }
 }
 
+async function renderPayments() {
+  const root = $("#payments-body");
+  if (!root) return;
+  let p = null;
+  try { p = await API.payments(); } catch (e) { root.innerHTML = `<p class="muted">Could not load payment settings: ${esc(e.message)}</p>`; return; }
+
+  if (!p.configured) {
+    root.innerHTML = `
+      <div class="row"><span class="grow">Status</span>${badge("not set up", "muted")}</div>
+      <p class="small muted">No UPI ID is saved. Sites the agent builds will show a pay page that
+        says payment is not set up, instead of a broken link.</p>
+      <div class="form-grid">
+        <input id="upi-id" placeholder="Your UPI ID, e.g. yourname@okhdfcbank" autocomplete="off" inputmode="email">
+        <input id="upi-name" placeholder="Payee name shown to buyers (optional)" autocomplete="off">
+        <input id="upi-pass" type="password" placeholder="Set a password (min 6 characters)" autocomplete="new-password">
+        <input id="upi-pass2" type="password" placeholder="Repeat the password" autocomplete="new-password">
+      </div>
+      <button class="btn primary" id="upi-save">Save payment details</button>
+      <p id="upi-result" class="small"></p>`;
+    $("#upi-save").onclick = async () => {
+      const upi = $("#upi-id").value.trim();
+      const name = $("#upi-name").value.trim();
+      const p1 = $("#upi-pass").value, p2 = $("#upi-pass2").value;
+      const out = $("#upi-result");
+      if (p1 !== p2) { out.textContent = "The two passwords do not match."; out.className = "small err-text"; return; }
+      if (p1.length < 6) { out.textContent = "Password must be at least 6 characters."; out.className = "small err-text"; return; }
+      out.textContent = "Saving…"; out.className = "small muted";
+      try {
+        await API.paymentsSetup({ upi_id: upi, password: p1, payee_name: name, currency: "INR" });
+        toast("Payment details saved", "ok");
+        await renderPayments();
+      } catch (e) { out.textContent = "Failed: " + e.message; out.className = "small err-text"; }
+    };
+    return;
+  }
+
+  // Configured: show masked ID and a password-gated edit form.
+  root.innerHTML = `
+    <div class="row"><span class="grow">Status</span>${badge("set up", "ok")}</div>
+    <div class="row"><span class="grow">UPI ID</span><code>${esc(p.upi_id_masked)}</code></div>
+    <div class="row"><span class="grow">Payee name</span><span>${esc(p.payee_name || "—")}</span></div>
+    <div class="row"><span class="grow">Last changed</span><span>${p.updated_at ? new Date(p.updated_at * 1000).toLocaleString() : "—"}</span></div>
+    <div class="row gap wrap" style="margin-top:8px">
+      <a class="btn" href="/api/payments/qr.svg" target="_blank" rel="noopener">View payment QR</a>
+    </div>
+    <details>
+      <summary>Change the UPI ID or password (password required)</summary>
+      <div class="form-grid">
+        <input id="upi-cur" type="password" placeholder="Current password" autocomplete="current-password">
+        <input id="upi-new" placeholder="New UPI ID (leave blank to keep)" autocomplete="off" inputmode="email">
+        <input id="upi-newname" placeholder="New payee name (leave blank to keep)" autocomplete="off">
+        <input id="upi-newpass" type="password" placeholder="New password (leave blank to keep)" autocomplete="new-password">
+      </div>
+      <button class="btn primary" id="upi-change">Apply change</button>
+      <p id="upi-result" class="small"></p>
+    </details>`;
+  $("#upi-change").onclick = async () => {
+    const out = $("#upi-result");
+    const payload = { current_password: $("#upi-cur").value };
+    const newUpi = $("#upi-new").value.trim();
+    const newName = $("#upi-newname").value.trim();
+    const newPass = $("#upi-newpass").value;
+    if (newUpi) payload.upi_id = newUpi;
+    if (newName) payload.payee_name = newName;
+    if (newPass) payload.new_password = newPass;
+    if (Object.keys(payload).length === 1) {
+      out.textContent = "Nothing to change."; out.className = "small err-text"; return;
+    }
+    out.textContent = "Applying…"; out.className = "small muted";
+    try {
+      await API.paymentsChange(payload);
+      toast("Payment details updated", "ok");
+      await renderPayments();
+    } catch (e) { out.textContent = "Failed: " + e.message; out.className = "small err-text"; }
+  };
+}
+
 function bindSettings(s) {
   const saveSecrets = $("#save-secrets");
   if (saveSecrets) saveSecrets.onclick = async () => {
     const patch = {};
     const map = { "sec-groq": "groq_api_key", "sec-gemini": "gemini_api_key",
+                  "sec-cerebras": "cerebras_api_key", "sec-github": "github_models_token",
+                  "sec-mistral": "mistral_api_key",
                   "sec-openrouter": "openrouter_api_key", "sec-openai": "openai_api_key",
                   "sec-baseurl": "openai_base_url", "sec-model": "openai_model",
                   "sec-openalex": "openalex_api_key" };
@@ -924,6 +1054,33 @@ function bindSettings(s) {
       const res = await API.probeModel({ prompt: "Reply with the single word: ready" });
       $("#probe-result").textContent = `OK via ${res.provider}/${res.model}: ${res.text}`;
     } catch (e) { $("#probe-result").textContent = "Failed: " + e.message; }
+  };
+  const saveReactive = $("#save-reactive");
+  if (saveReactive) saveReactive.onclick = async () => {
+    const on = $("#pref-reactive").checked;
+    const out = $("#reactive-result");
+    out.textContent = "Saving…";
+    try {
+      await API.updateSettings({ reactive: on });
+      out.textContent = on ? "Reactive loop enabled." : "Reactive loop disabled.";
+      toast("Settings saved", "ok");
+    } catch (e) { out.textContent = "Failed: " + e.message; }
+  };
+  const watchdogRun = $("#watchdog-run");
+  if (watchdogRun) watchdogRun.onclick = async () => {
+    watchdogRun.disabled = true;
+    $("#watchdog-status").textContent = "Running a check over generated sites…";
+    try {
+      const res = await API.watchdogRun();
+      const st = res.state;
+      $("#watchdog-status").textContent =
+        `Checked ${st.artifacts_checked} site(s); repaired ${st.artifacts_repaired}, ` +
+        `failed ${st.artifacts_failed}. ${st.watching} site(s) monitored.`;
+      toast("Check complete", "ok");
+    } catch (e) {
+      $("#watchdog-status").textContent = "Check failed: " + e.message;
+      toast("Check failed: " + e.message, "err");
+    } finally { watchdogRun.disabled = false; }
   };
   const exportLocal = $("#export-local");
   if (exportLocal) exportLocal.onclick = async () => {

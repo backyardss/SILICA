@@ -26,10 +26,11 @@ from .db import Database
 from .gateway import ModelError, ModelGateway
 from .orchestrator import Orchestrator
 from .schemas import (CommandCreate, HumanActionUpdate, LoginRequest, ModelProbe,
-                      ProjectCreate, ProjectUpdate, SecretUpdate, SettingsUpdate,
-                      SyncAck, SyncPush, TaskAction)
+                      PaymentChange, PaymentSetup, ProjectCreate, ProjectUpdate,
+                      SecretUpdate, SettingsUpdate, SyncAck, SyncPush, TaskAction)
 from .store import Store
 from .tools import Registry
+from .watchdog import Watchdog
 
 STATIC_DIR = Path(__file__).parent / "static"
 
@@ -53,6 +54,7 @@ async def lifespan(app: FastAPI):
     gateway = ModelGateway(settings)
     registry = Registry()
     orchestrator = Orchestrator(settings, store, registry, gateway)
+    watchdog = Watchdog(settings, store, gateway)
 
     app.state.settings = settings
     app.state.db = db
@@ -60,6 +62,19 @@ async def lifespan(app: FastAPI):
     app.state.gateway = gateway
     app.state.registry = registry
     app.state.orchestrator = orchestrator
+    app.state.watchdog = watchdog
+
+    # Preferences the operator set from the phone persist in the database, so a
+    # restart must re-apply them over the environment defaults.
+    stored_default = db.get_setting("default_provider")
+    if stored_default:
+        settings.default_provider = str(stored_default)
+    stored_reactive = db.get_setting("reactive")
+    if stored_reactive is not None:
+        settings.reactive = bool(stored_reactive)
+    stored_retention = db.get_setting("retention_hours")
+    if stored_retention is not None:
+        settings.retention_hours = int(stored_retention)
 
     def _usage_sink(provider: str, model: str, pt: int, ct: int, ok: bool, detail: str) -> None:
         store.record_usage(provider, model, None, pt, ct, 0.0, ok, detail)
@@ -73,9 +88,11 @@ async def lifespan(app: FastAPI):
     store.emit(None, None, None, "system.start",
                summary=f"Backend started (v{__version__}, schema {db.stats()['schema_version']})")
     await orchestrator.start()
+    watchdog.start()
     try:
         yield
     finally:
+        await watchdog.stop()
         await orchestrator.stop()
         await gateway.aclose()
         store.emit(None, None, None, "system.stop", summary="Backend stopping")
@@ -161,6 +178,27 @@ async def health_deep(request: Request):
     model = await gateway.health()
     return {"ok": model.get("ok", False), "model": model,
             "db": store.db.stats(), "providers": await gateway.available_providers()}
+
+
+@app.get("/api/watchdog")
+async def watchdog_status(request: Request, _: str = Depends(require_session)):
+    """Status of the scheduled verify-and-repair sweep over generated sites."""
+    wd = getattr(request.app.state, "watchdog", None)
+    if wd is None:
+        return {"enabled": False}
+    return {"enabled": True, **wd.state.to_dict()}
+
+
+@app.post("/api/watchdog/run")
+async def watchdog_run(request: Request, _: str = Depends(require_session)):
+    """Run one sweep now, without waiting for the interval."""
+    wd = getattr(request.app.state, "watchdog", None)
+    if wd is None:
+        raise HTTPException(status_code=404, detail="watchdog is not enabled")
+    # Use the async sweep so a fault the deterministic ladder cannot fix still
+    # escalates to the model, exactly as the scheduled sweep does.
+    result = await wd.sweep()
+    return {"ok": True, "result": result, "state": wd.state.to_dict()}
 
 
 # =========================== projects ===========================
@@ -441,6 +479,8 @@ async def get_settings_endpoint(request: Request, _: str = Depends(require_sessi
         "default_provider": settings.default_provider,
         "models": {
             "groq": settings.groq_model, "gemini": settings.gemini_model,
+            "cerebras": settings.cerebras_model, "github": settings.github_models_model,
+            "mistral": settings.mistral_model,
             "openrouter": settings.openrouter_model, "openai": settings.openai_model,
             "openai_base_url": settings.openai_base_url,
         },
@@ -448,6 +488,7 @@ async def get_settings_endpoint(request: Request, _: str = Depends(require_sessi
             "tool_permissions": store.db.get_setting("tool_permissions") or {},
             "privacy_minimize_payloads": store.db.get_setting("privacy_minimize_payloads", True),
             "use_model_planner": store.db.get_setting("use_model_planner", True),
+            "reactive": settings.reactive,
             "retention_hours": settings.retention_hours,
         },
         "worker": {"global_paused": request.app.state.orchestrator.global_paused},
@@ -470,6 +511,9 @@ async def update_settings(body: SettingsUpdate, request: Request, _: str = Depen
         store.db.set_setting("retention_hours", body.retention_hours)
     if body.default_provider:
         store.db.set_setting("default_provider", body.default_provider)
+    if body.reactive is not None:
+        request.app.state.settings.reactive = body.reactive
+        store.db.set_setting("reactive", body.reactive)
     store.emit(None, None, None, "settings.updated", summary="Settings updated by operator")
     return {"ok": True}
 
@@ -486,6 +530,9 @@ async def update_secrets(body: SecretUpdate, request: Request, _: str = Depends(
     settings: Settings = request.app.state.settings
     mapping = {
         "groq_api_key": "GROQ_API_KEY", "gemini_api_key": "GEMINI_API_KEY",
+        "cerebras_api_key": "CEREBRAS_API_KEY",
+        "github_models_token": "GITHUB_MODELS_TOKEN",
+        "mistral_api_key": "MISTRAL_API_KEY",
         "openrouter_api_key": "OPENROUTER_API_KEY", "openai_api_key": "OPENAI_API_KEY",
         "openai_base_url": "OPENAI_BASE_URL", "openai_model": "OPENAI_MODEL",
         "openalex_api_key": "OPENALEX_API_KEY",
@@ -504,6 +551,91 @@ async def update_secrets(body: SecretUpdate, request: Request, _: str = Depends(
                    summary=f"Provider credentials updated: {', '.join(updated)}")
     return {"ok": True, "updated": updated,
             "provider_status": settings.provider_status()}
+
+
+# ==================== payments (UPI, money in only) ====================
+@app.get("/api/payments")
+async def payments_status(request: Request, _: str = Depends(require_session)):
+    """Payment settings. Returns only a masked UPI ID - never the full value."""
+    from .payments import PaymentStore
+    ps = PaymentStore(request.app.state.store.db)
+    return ps.public_status()
+
+
+@app.post("/api/payments/setup")
+async def payments_setup(body: PaymentSetup, request: Request,
+                         _: str = Depends(require_session)):
+    """First-time setup: store the UPI ID behind a password. Fails if already set."""
+    from .payments import PaymentStore, validate_upi_id
+    client = request.client.host if request.client else "unknown"
+    if not _rate_limit(f"pay-setup:{client}", limit=10, window=300):
+        raise HTTPException(status_code=429, detail="Too many attempts. Wait a few minutes.")
+    ok, err = validate_upi_id(body.upi_id)
+    if not ok:
+        raise HTTPException(status_code=400, detail=err)
+    ps = PaymentStore(request.app.state.store.db)
+    ok, msg = ps.set_credentials(body.upi_id, body.password, body.payee_name, body.currency)
+    if not ok:
+        raise HTTPException(status_code=409, detail=msg)
+    request.app.state.store.emit(None, None, None, "payments.configured",
+                                 summary="UPI payment details saved (password protected)")
+    return {"ok": True, "status": ps.public_status()}
+
+
+@app.post("/api/payments/change")
+async def payments_change(body: PaymentChange, request: Request,
+                          _: str = Depends(require_session)):
+    """Change the UPI ID and/or password. Requires the current password.
+
+    The password gate is deliberate: a change here redirects incoming money, so
+    an authenticated session alone must not be enough to do it.
+    """
+    from .payments import PaymentStore
+    client = request.client.host if request.client else "unknown"
+    if not _rate_limit(f"pay-change:{client}", limit=10, window=300):
+        raise HTTPException(status_code=429, detail="Too many attempts. Wait a few minutes.")
+    ps = PaymentStore(request.app.state.store.db)
+    if not ps.is_configured():
+        raise HTTPException(status_code=404, detail="Payments are not set up yet")
+    ok, msg = ps.change(body.current_password, body.new_password, body.upi_id,
+                        body.payee_name, body.currency)
+    if not ok:
+        request.app.state.store.emit(None, None, None, "payments.change_denied",
+                                     summary="Payment change denied: wrong password",
+                                     level="warning")
+        raise HTTPException(status_code=403, detail=msg)
+    request.app.state.store.emit(None, None, None, "payments.changed",
+                                 summary="UPI payment details changed")
+    return {"ok": True, "status": ps.public_status()}
+
+
+@app.post("/api/payments/verify")
+async def payments_verify(body: PaymentChange, request: Request,
+                          _: str = Depends(require_session)):
+    """Check a password without changing anything (used to unlock the edit form)."""
+    from .payments import PaymentStore
+    client = request.client.host if request.client else "unknown"
+    if not _rate_limit(f"pay-verify:{client}", limit=20, window=300):
+        raise HTTPException(status_code=429, detail="Too many attempts. Wait a few minutes.")
+    ps = PaymentStore(request.app.state.store.db)
+    if not ps.is_configured():
+        raise HTTPException(status_code=404, detail="Payments are not set up yet")
+    if not ps.verify_password(body.current_password):
+        raise HTTPException(status_code=403, detail="Incorrect password")
+    return {"ok": True}
+
+
+@app.get("/api/payments/qr.svg")
+async def payments_qr(request: Request, amount: float | None = None, note: str = "",
+                      _: str = Depends(require_session)):
+    """The operator's own payment QR, for their eyes only. Requires a session."""
+    from .payments import PaymentStore
+    from fastapi.responses import Response as RawResponse
+    ps = PaymentStore(request.app.state.store.db)
+    link = ps.payment_link(amount=amount, note=note)
+    if not link.get("configured") or not link.get("qr_svg"):
+        raise HTTPException(status_code=404, detail="Payments are not configured")
+    return RawResponse(content=link["qr_svg"], media_type="image/svg+xml")
 
 
 @app.get("/api/tools")

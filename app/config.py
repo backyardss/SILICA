@@ -50,6 +50,15 @@ class Settings:
 
     openalex_api_key: str = ""
 
+    # Additional free, OpenAI-compatible providers. All have a no-cost tier and
+    # are tried only when a key is present, so adding a key is the whole setup.
+    cerebras_api_key: str = ""
+    cerebras_model: str = "llama-3.3-70b"
+    mistral_api_key: str = ""
+    mistral_model: str = "mistral-small-latest"
+    github_models_token: str = ""
+    github_models_model: str = "gpt-4o-mini"
+
     # When set, the gateway has no providers at all. Used to exercise the
     # deterministic no-model path (and in CI, where outbound model access may be
     # blocked). The app must still produce a real report from real evidence.
@@ -60,6 +69,25 @@ class Settings:
     max_concurrent_tasks: int = 2
     tool_timeout: int = 60
     require_approval_for_effects: bool = True
+
+    # The reactive loop lets the model revise the remaining plan after each real
+    # result (see app/reactive.py). Off by default: the deterministic plan path is
+    # cheaper and predictable, and this costs one model call per step. Bounded by
+    # max_react_steps so it can never run away.
+    reactive: bool = False
+    max_react_steps: int = 8
+    # Per-task ceiling for run_tests commands. Code that installs a dependency or
+    # builds a project needs more than the default tool timeout.
+    sandbox_command_timeout: int = 300
+
+    # How many model-assisted repairs a single failed step may receive before it
+    # is handed to the operator. Bounded so a bad step cannot loop forever.
+    max_step_repairs: int = 2
+
+    # The watchdog re-runs generated artifacts on a timer and repairs what it
+    # can. Off by default only when WATCHDOG_ENABLED is explicitly false.
+    watchdog_enabled: bool = True
+    watchdog_interval: int = 300
 
     version: str = "1.0.0"
 
@@ -83,12 +111,25 @@ class Settings:
             openai_model=os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip(),
             openai_base_url=os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").strip(),
             openalex_api_key=os.getenv("OPENALEX_API_KEY", "").strip(),
+            cerebras_api_key=os.getenv("CEREBRAS_API_KEY", "").strip(),
+            cerebras_model=os.getenv("CEREBRAS_MODEL", "llama-3.3-70b").strip(),
+            mistral_api_key=os.getenv("MISTRAL_API_KEY", "").strip(),
+            mistral_model=os.getenv("MISTRAL_MODEL", "mistral-small-latest").strip(),
+            github_models_token=(os.getenv("GITHUB_MODELS_TOKEN", "").strip()
+                                 or os.getenv("GITHUB_TOKEN", "").strip()),
+            github_models_model=os.getenv("GITHUB_MODELS_MODEL", "gpt-4o-mini").strip(),
             offline_mode=_bool("OFFLINE_MODE", False),
             retention_hours=_int("RETENTION_HOURS", 72),
             max_steps=_int("MAX_STEPS", 40),
             max_concurrent_tasks=_int("MAX_CONCURRENT_TASKS", 2),
             tool_timeout=_int("TOOL_TIMEOUT", 60),
             require_approval_for_effects=_bool("REQUIRE_APPROVAL_FOR_EFFECTS", True),
+            reactive=_bool("REACTIVE", False),
+            max_react_steps=_int("MAX_REACT_STEPS", 8),
+            sandbox_command_timeout=_int("SANDBOX_COMMAND_TIMEOUT", 300),
+            max_step_repairs=_int("MAX_STEP_REPAIRS", 2),
+            watchdog_enabled=_bool("WATCHDOG_ENABLED", True),
+            watchdog_interval=_int("WATCHDOG_INTERVAL", 300),
         )
         s.data_dir.mkdir(parents=True, exist_ok=True)
         return s
@@ -103,6 +144,9 @@ class Settings:
             "pollinations": True,  # keyless default
             "groq": bool(self.groq_api_key),
             "gemini": bool(self.gemini_api_key),
+            "cerebras": bool(self.cerebras_api_key),
+            "github": bool(self.github_models_token),
+            "mistral": bool(self.mistral_api_key),
             "openrouter": bool(self.openrouter_api_key),
             "openai": bool(self.openai_api_key),
         }

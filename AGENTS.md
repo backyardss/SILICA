@@ -29,7 +29,10 @@ otherwise block-buffered when redirected to a file.
   human actions, sync outbox.
 - `app/orchestrator.py` — the durable state machine and in-process worker.
 - `app/planner.py` — plan templates; model plans are validated against the tool allow-list.
-- `app/gateway.py` — provider-agnostic model gateway (fallback, cooldowns, usage tracking).
+- `app/gateway.py` — provider-agnostic model gateway (fallback, cooldowns, usage tracking,
+  task-tier ordering).
+- `app/brief.py` — compiles the durable record into a bounded "running brief" for model context.
+- `app/reactive.py` — bounded after-each-step decision (continue / insert / revise / stop).
 - `app/report.py` — evidence assembly and report composition.
 - `app/tools/` — the tool registry and the research/analysis/development/business tools.
 
@@ -64,6 +67,48 @@ otherwise block-buffered when redirected to a file.
   Never drop a column or table that holds user data.
 - **Secrets stay server-side.** Provider keys live in env or the server settings store.
   The API returns masked values; the frontend bundle contains none.
+- **A generated artifact is verified by running it, never by trusting the build tool.**
+  Tools that write something runnable declare `artifact_kind` and return its root from
+  `artifact_root`. After such a step succeeds, `orchestrator._verify_artifact` runs
+  `app/verify.py` against it and repairs recognised faults before the step counts as done.
+  Build tools must therefore leave `verified=False` in their `ToolResult` — the orchestrator
+  sets it from the actual run. If verification cannot pass, the step is failed and its
+  dependents (push, deploy) are held; never let an unverified artifact be reported as done.
+- **Self-healing has two triggers, not one.** The orchestrator verifies right after a build;
+  `app/watchdog.py` re-verifies on a timer (`WATCHDOG_INTERVAL`) so a regression after a
+  clean build is caught. The watchdog fingerprints artifacts and skips unchanged healthy
+  ones, and `store.add_human_action` dedupes by title, so a persistent failure yields one
+  action rather than one per tick.
+- **Repairs climb a ladder; never skip a rung.** `app/verify.py` tries surgical rules first
+  (exact, keyed to a known fault), then regeneration from the canonical templates, then a
+  model patch. Regeneration refuses to run when the catalogue cannot be recovered — wiping a
+  site's products to make it "pass" would be worse than leaving it held. The model patch is
+  only kept if every file it proposes parses and the path stays inside the artifact; whether
+  it fixes the fault is decided by re-verification, not by the model's claim.
+- **The verifier must exercise the whole surface, not one path.** Checks are grouped
+  (structure, syntax, import, core, pages, orders, seo, payments) and every check is a real
+  request through `TestClient`. When adding a generated-app behaviour, add a check for it in
+  `_exercise_shop` and, where a rule can fix it, a rule in `repair_fastapi_shop`.
+- **A failed step is diagnosed and repaired, not just retried.** `app/recovery.py`
+  classifies the failure (transient / bad-args / unknown-tool / tool-error). Transient errors
+  get a bounded backoff retry; bad arguments and unusable tools are repaired by the model and
+  the proposal is validated (tool name against the registry, arguments against the tool's
+  schema) before it is substituted onto the step and re-run. The model never runs a tool
+  itself. Bounded by `MAX_STEP_REPAIRS`. A missing credential is left as a `blocked` wait —
+  do not route it through the repair ladder.
+- **Provenance makes regeneration safe.** `build_web_app` writes `.silica/spec.json`; the
+  repair path reads it (falling back to the artifact's own files, then the seeded database) so
+  a rebuilt file keeps the operator's products and payment details. Never regenerate from a
+  spec that has no products.
+- **The reactive loop is advisory, never load-bearing.** `app/reactive.py` may continue, insert,
+  revise or stop, but it must never execute a tool and must never break a task: a bad proposal is
+  dropped after the same registry/schema validation the planner uses, a duplicate `(tool, args)` is
+  ignored, and any failure (unreachable provider, bad JSON) falls back to running the original plan.
+  It is off by default (`REACTIVE=0`) and bounded by `MAX_REACT_STEPS` on top of the task step budget.
+  The model's decision is context, not authority.
+- **Prompt context is bounded.** `app/brief.py` feeds the model a compiled, hard-capped brief
+  (`MAX_SOURCES`/`MAX_COMPUTED`/`MAX_BRIEF_CHARS`), not the raw event log. Keep new sections of the
+  brief bounded too, or a long task will grow the prompt without limit.
 
 ## Gotchas found the hard way
 
@@ -74,6 +119,14 @@ otherwise block-buffered when redirected to a file.
   disk to a paid Render web service"). `render.yaml` therefore requests no disk.
 - `run.sh` sources `.env` only for variables that are not already in the environment, so
   a platform-injected `PORT`/`DATA_DIR` is never overridden by a stale `.env`.
+- `jinja2` is a real runtime dependency, not just a test one: the generated FastAPI shops use
+  `Jinja2Templates`, and `app/verify.py` imports the generated app to check it. If it is missing,
+  verification fails with "jinja2 must be installed" and every site test fails. It is pinned in
+  `requirements.txt`; keep it there.
+- `run_tests` runs inside the project sandbox with a configurable ceiling
+  (`SANDBOX_COMMAND_TIMEOUT`, default 300 s). The orchestrator's outer deadline is derived from the
+  same value, so raising the tool's budget cannot cause the worker to kill a command the sandbox is
+  still running.
 - The acceptance H4/H5 checks look for secret *values*, not the words "token"/"api_key",
   because `completion_tokens` and a form field name are not leaks.
 - A model-planned task once looped forever emitting `task.state → running`. The cause was

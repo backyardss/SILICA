@@ -177,6 +177,50 @@ class Store:
             out.append(self.get_step(sid))
         return out
 
+    def append_steps(self, task_id: str, steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Add steps to the end of an existing plan, continuing the `idx` sequence.
+
+        Used by the reactive loop to insert or replace remaining work after a step
+        has run. New steps are independent (`depends_on` empty) so they are eligible
+        immediately: what they depend on has, by construction, already happened.
+        """
+        existing = self.db.query(
+            "SELECT COALESCE(MAX(idx), -1) AS m FROM steps WHERE task_id=?", (task_id,))
+        start = int(existing[0]["m"]) + 1 if existing else 0
+        out: list[dict[str, Any]] = []
+        for offset, s in enumerate(steps):
+            idx = start + offset
+            sid = new_id("stp")
+            self.db.insert("steps", {
+                "id": sid, "task_id": task_id, "idx": idx,
+                "title": s.get("title", f"Step {idx + 1}"),
+                "tool": s.get("tool", "noop"),
+                "args_json": _dumps(s.get("args", {})),
+                "depends_on": "",
+                "criteria": s.get("criteria", ""),
+                "optional": 1 if s.get("optional") else 0,
+                "status": "pending", "attempts": 0,
+                "idempotency_key": f"{task_id}:{idx}:{s.get('tool', 'noop')}",
+                "output_json": None, "error": None,
+                "started_at": None, "finished_at": None,
+            })
+            out.append(self.get_step(sid))
+        return out
+
+    def drop_pending_steps(self, task_id: str) -> int:
+        """Delete the not-yet-run steps of a task. Returns how many were dropped.
+
+        Used by `revise`: the remaining plan is replaced, so the steps that had
+        not started are removed. Only `pending`/`retrying` steps are touched, so a
+        step that already ran (or is waiting on approval) is never lost.
+        """
+        rows = self.db.query(
+            "SELECT id FROM steps WHERE task_id=? AND status IN ('pending','retrying')",
+            (task_id,))
+        for r in rows:
+            self.db.execute("DELETE FROM steps WHERE id=?", (r["id"],))
+        return len(rows)
+
     def get_step(self, sid: str) -> dict[str, Any] | None:
         row = self.db.one("SELECT * FROM steps WHERE id=?", (sid,))
         if not row:

@@ -16,6 +16,7 @@ maintain it without the agent.
 """
 from __future__ import annotations
 
+import html
 import json
 import re
 from pathlib import Path
@@ -39,6 +40,7 @@ database, so the site can grow without editing markup.
 from __future__ import annotations
 
 import json
+import math
 import os
 import sqlite3
 from pathlib import Path
@@ -77,6 +79,13 @@ def init_db() -> None:
         CREATE TABLE IF NOT EXISTS messages (
             id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL,
             body TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+        CREATE TABLE IF NOT EXISTS orders (
+            id INTEGER PRIMARY KEY, reference TEXT UNIQUE NOT NULL,
+            product_slug TEXT NOT NULL DEFAULT '', item TEXT NOT NULL DEFAULT '',
+            amount REAL NOT NULL DEFAULT 0, currency TEXT NOT NULL DEFAULT 'INR',
+            customer_name TEXT NOT NULL DEFAULT '', customer_email TEXT NOT NULL DEFAULT '',
+            note TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'awaiting_payment',
+            created_at TEXT NOT NULL DEFAULT (datetime('now')));
         """
     )
     for p in seed:
@@ -137,6 +146,90 @@ def contact(name: str = Form(...), email: str = Form(...), body: str = Form(...)
     return RedirectResponse("/?sent=1", status_code=303)
 
 
+# ---- ordering and payment (UPI, money in only) -----------------------------
+# UPI_ID and PAYEE come from the operator's saved settings, filled in at build
+# time. If the operator has not set a UPI ID, the pay page says so instead of
+# showing a broken link.
+UPI_ID = "__UPI_ID__"
+PAYEE_NAME = "__PAYEE_NAME__"
+
+
+def _pay_uri(amount: float, note: str) -> str:
+    from urllib.parse import quote, urlencode
+    params = [("pa", UPI_ID), ("pn", PAYEE_NAME), ("am", f"{amount:.2f}"),
+              ("cu", "INR"), ("tn", note[:50])]
+    return "upi://pay?" + urlencode(params, quote_via=quote)
+
+
+def _clean_amount(raw: str) -> float:
+    """Amounts come from the buyer, so they are re-derived here, never trusted.
+
+    A hidden form field is only a convenience: anyone can post any value. Every
+    amount is bounded to a positive, finite number before it is stored, so a
+    tampered or malformed value cannot produce a negative, infinite or NaN order.
+    """
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(value) or value < 0:
+        return 0.0
+    return round(min(value, 100_000_000.0), 2)
+
+
+@app.post("/order")
+def order(product_slug: str = Form(""), item: str = Form(""),
+          customer_name: str = Form(""),
+          customer_email: str = Form(""), note: str = Form("")):
+    """Record an order, then send the buyer to the payment page.
+
+    The price is looked up from the catalogue and never taken from the form:
+    a hidden field is only a convenience and anyone can post any value to it.
+    """
+    import secrets
+    conn = db()
+    row = conn.execute("SELECT name,price FROM products WHERE slug=?",
+                       (product_slug[:120],)).fetchone()
+    if row is None:
+        conn.close()
+        raise HTTPException(status_code=400, detail="unknown product")
+    ref = "ORD-" + secrets.token_hex(4).upper()
+    conn.execute(
+        "INSERT INTO orders (reference,product_slug,item,amount,currency,"
+        "customer_name,customer_email,note) VALUES (?,?,?,?,?,?,?,?)",
+        (ref, product_slug[:120], (row["name"] or item)[:200],
+         _clean_amount(row["price"]), "INR",
+         customer_name[:200], customer_email[:320], note[:2000]))
+    conn.commit()
+    conn.close()
+    return RedirectResponse(f"/pay/{ref}", status_code=303)
+
+
+@app.get("/pay/{reference}", response_class=HTMLResponse)
+def pay(request: Request, reference: str):
+    conn = db()
+    row = conn.execute("SELECT * FROM orders WHERE reference=?", (reference,)).fetchone()
+    conn.close()
+    if not row:
+        raise HTTPException(status_code=404, detail="order not found")
+    o = dict(row)
+    uri = _pay_uri(float(o["amount"]), f"Order {reference}") if UPI_ID else ""
+    return templates.TemplateResponse(request, "pay.html", {
+        "order": o, "pay_uri": uri, "upi_set": bool(UPI_ID), "upi_id": UPI_ID,
+        "payee_name": PAYEE_NAME, "title": f"Pay for order {reference}",
+        "site_url": SITE_URL})
+
+
+@app.get("/order/{reference}/received")
+def order_received(reference: str):
+    """The buyer's own claim that they have paid. The operator verifies the money."""
+    conn = db()
+    conn.execute("UPDATE orders SET status='claimed_paid' WHERE reference=?", (reference,))
+    conn.commit()
+    conn.close()
+    return RedirectResponse(f"/pay/{reference}", status_code=303)
+
+
 @app.get("/api/products")
 def api_products() -> list[dict]:
     conn = db()
@@ -187,6 +280,8 @@ header a{color:var(--ink);text-decoration:none;font-weight:650}
 form{display:grid;gap:10px;max-width:420px}
 input,textarea,button{font:inherit;padding:10px;border:1px solid var(--line);border-radius:8px}
 button{background:var(--accent);color:#fff;border:0;font-weight:600;cursor:pointer;min-height:44px}
+.paybtn{display:inline-block;background:var(--accent);color:#fff;text-decoration:none;font-weight:700;padding:14px 20px;border-radius:10px;min-height:44px}
+code{background:#f4f5f8;padding:2px 6px;border-radius:6px;font-size:.95em}
 .muted{color:var(--muted);font-size:.9rem}
 footer{border-top:1px solid var(--line);margin-top:40px;padding:20px;color:var(--muted);font-size:.85rem}
 </style>
@@ -241,12 +336,49 @@ PRODUCT_HTML = '''{% extends "base.html" %}
  "price":{{ product.price }},"priceCurrency":{{ product.currency|tojson }},
  "url":"{{ site_url }}/product/{{ product.slug }}"}}
 </script>
+<h2>Order this</h2>
+<form method="post" action="/order">
+  <input type="hidden" name="product_slug" value="{{ product.slug }}">
+  <input type="hidden" name="item" value="{{ product.name }}">
+  <input name="customer_name" placeholder="Your name" required>
+  <input name="customer_email" type="email" placeholder="Your email" required>
+  <textarea name="note" rows="2" placeholder="Delivery address or notes"></textarea>
+  <button type="submit">Place order</button>
+</form>
+<p class="muted">Payment is by UPI on the next screen. You choose when to pay.</p>
+<h2>Ask about this</h2>
 <form method="post" action="/contact">
   <input name="name" placeholder="Your name" required>
   <input name="email" type="email" placeholder="Your email" required>
   <textarea name="body" rows="3" placeholder="Ask about {{ product.name }}" required></textarea>
   <button type="submit">Ask about this</button>
 </form>
+{% endblock %}
+'''
+
+PAY_HTML = '''{% extends "base.html" %}
+{% block body %}
+<h1>Pay for order {{ order.reference }}</h1>
+<p class="muted">{{ order.item }}{% if order.customer_name %} · {{ order.customer_name }}{% endif %}</p>
+<p class="price" style="font-size:1.6rem">₹{{ '%.2f'|format(order.amount) }}</p>
+
+{% if order.status == 'claimed_paid' %}
+  <p><strong>Thank you.</strong> You told us you have paid. The seller will confirm
+  receipt and get in touch{% if order.customer_email %} at {{ order.customer_email }}{% endif %}.</p>
+{% elif upi_set %}
+  <p>Open your UPI app and pay {% if payee_name %}<strong>{{ payee_name }}</strong>{% endif %}.</p>
+  <p><a class="paybtn" href="{{ pay_uri }}">Open UPI app to pay ₹{{ '%.2f'|format(order.amount) }}</a></p>
+  <p class="muted small">Or pay to UPI ID: <code>{{ upi_id }}</code></p>
+  <p class="muted small">If the button does not open your app, open your UPI app and pay the
+  UPI ID shown above, using <strong>{{ order.reference }}</strong> as the note.</p>
+  <p><a href="/order/{{ order.reference }}/received">I have paid</a></p>
+{% else %}
+  <p>This shop has not finished setting up online payment yet. Please use the contact
+  form and the seller will send payment details.</p>
+{% endif %}
+
+<p class="muted small">This page records your order. The seller confirms the payment
+in their own UPI app; this site does not handle your money.</p>
 {% endblock %}
 '''
 
@@ -272,6 +404,202 @@ PLACEHOLDER_SVG = (
 )
 
 
+def render_site(spec: dict[str, Any]) -> dict[str, str]:
+    """Render every file of a storefront from the canonical templates.
+
+    `spec` is the same shape `build_web_app` accepts: title, description,
+    currency, accent, products, and optional payment details. This is the single
+    source of truth for what a generated storefront looks like, so the repair
+    path can rebuild any file that has been corrupted rather than patching it
+    blindly. It is pure: it returns a mapping and touches no disk.
+    """
+    title = str(spec.get("title") or "Shop")[:120]
+    description = str(spec.get("description") or title)[:300]
+    currency = str(spec.get("currency") or "USD").upper()[:8]
+    accent = str(spec.get("accent") or "#3b5bdb")
+    if not re.fullmatch(r"#[0-9a-fA-F]{3,8}", accent):
+        accent = "#3b5bdb"
+    free_over = spec.get("free_shipping_over")
+    free_txt = f"{currency} {float(free_over):.0f}" if free_over else "—"
+
+    products = spec.get("products") or []
+    rows = []
+    for p in products:
+        if not isinstance(p, dict) or not p.get("name"):
+            continue
+        try:
+            price = float(p.get("price", 0))
+        except (TypeError, ValueError):
+            price = 0.0
+        rows.append({"slug": _slug(p["name"]), "name": str(p["name"])[:200],
+                     "description": str(p.get("description", ""))[:2000],
+                     "price": round(price, 2), "currency": currency,
+                     "image": str(p.get("image", ""))[:500],
+                     "tags": [str(t)[:40] for t in (p.get("tags") or [])]})
+
+    subs = {"__TITLE__": title, "__DESCRIPTION__": description, "__ACCENT__": accent,
+            "__FREESHIP__": free_txt, "__CURRENCY__": currency,
+            "__UPI_ID__": str(spec.get("upi_id") or ""),
+            "__PAYEE_NAME__": str(spec.get("payee_name") or "")}
+
+    # Values reach two different contexts, so they are escaped per context:
+    # a Python string literal in the generated app, and HTML in the templates.
+    # Unescaped, a quote in a payee name (e.g. O'Brien) or a title would break
+    # the generated Python or inject markup.
+    def py_str(text: str) -> str:
+        return json.dumps(str(text))[1:-1]
+
+    def html_esc(text: str) -> str:
+        return html.escape(str(text), quote=True)
+
+    py_subs = {k: py_str(v) for k, v in subs.items()}
+    html_subs = {k: html_esc(v) for k, v in subs.items()}
+
+    def fill(text: str, mapping: dict[str, str]) -> str:
+        for k, v in mapping.items():
+            text = text.replace(k, v)
+        return text
+
+    return {
+        "app/__init__.py": "",
+        "app/main.py": fill(MAIN_PY, py_subs),
+        "templates/base.html": fill(BASE_HTML, html_subs),
+        "templates/index.html": fill(INDEX_HTML, html_subs),
+        "templates/product.html": fill(PRODUCT_HTML, html_subs),
+        "templates/pay.html": fill(PAY_HTML, html_subs),
+        "static/placeholder.svg": PLACEHOLDER_SVG,
+        "data/products.json": json.dumps(rows, indent=2),
+        "requirements.txt": REQUIREMENTS,
+        "render.yaml": fill(RENDER_YAML, html_subs).replace("__NAME__", _slug(title)),
+        "README.md": (
+            f"# {title}\n\n{description}\n\n"
+            "A dynamic storefront (FastAPI + SQLite) with ordering and UPI payment.\n\n"
+            "## Run locally\n\n```\npip install -r requirements.txt\n"
+            "uvicorn app.main:app --reload\n```\n\nThen open http://localhost:8000.\n\n"
+            "## Deploy\n\nPush this folder to GitHub, then deploy it on Render with the "
+            "included `render.yaml`, or run the operator's `deploy_render` tool.\n\n"
+            "## Payments\n\nCustomers place an order, then pay the operator's UPI ID shown "
+            "on the order page. The site records the order and the customer's own "
+            "'I have paid' claim; the operator confirms receipt in their UPI app. The site "
+            "never handles money itself.\n\n"
+            "## Add products\n\nEdit `data/products.json` and restart. The database is "
+            "seeded from it on startup.\n"),
+        ".gitignore": "__pycache__/\n*.pyc\nstore.db\n.env\n",
+    }
+
+
+def build_spec(args: dict[str, Any], ctx: ToolContext) -> tuple[dict[str, Any] | None, str]:
+    """Turn a build_web_app request into a render spec, resolving payments.
+
+    Returns (spec, error). A non-empty error means the request is unusable.
+    """
+    products = args.get("products") or []
+    if not isinstance(products, list) or not products:
+        return None, "at least one product is required"
+    rows = []
+    for p in products:
+        if not isinstance(p, dict) or not p.get("name"):
+            return None, "each product needs a name"
+        try:
+            float(p.get("price", 0))
+        except (TypeError, ValueError):
+            return None, "product price must be a number"
+        rows.append(p)
+
+    # Payment inlet: read the operator's saved UPI details (read-only - this
+    # tool can never change them) and embed them. With none saved, the pay
+    # page says so rather than showing a broken link.
+    upi_id, payee = "", ""
+    if ctx.store is not None:
+        try:
+            from ..payments import PaymentStore
+            rec = PaymentStore(ctx.store.db).export_for_backup()
+            upi_id = rec.get("upi_id", "") or ""
+            payee = rec.get("payee_name", "") or ""
+        except Exception:
+            pass
+    if args.get("accept_payments") is False:
+        upi_id, payee = "", ""
+
+    return {"title": args.get("title") or "Shop",
+            "description": args.get("description") or args.get("title") or "Shop",
+            "currency": args.get("currency") or "USD",
+            "accent": args.get("accent") or "#3b5bdb",
+            "free_shipping_over": args.get("free_shipping_over"),
+            "products": rows, "upi_id": upi_id, "payee_name": payee}, ""
+
+
+def recover_spec(root: Path) -> dict[str, Any]:
+    """Rebuild a render spec from an existing generated site on disk.
+
+    Used by the repair path: when a file is corrupted we need to regenerate it
+    with the same values it was built with. The build tool writes a provenance
+    file (`.silica/spec.json`) recording the exact spec, so recovery is always
+    faithful. If that is missing (an older artifact), the products and payment
+    values are read back from the files themselves - never invented.
+    """
+    provenance = root / ".silica" / "spec.json"
+    if provenance.exists():
+        try:
+            spec = json.loads(provenance.read_text())
+            if isinstance(spec, dict) and spec.get("products"):
+                return spec
+        except Exception:
+            pass
+
+    spec: dict[str, Any] = {"title": "Shop", "description": "Shop", "currency": "USD",
+                            "accent": "#3b5bdb", "products": [], "upi_id": "",
+                            "payee_name": ""}
+    data = root / "data" / "products.json"
+    if data.exists():
+        try:
+            products = json.loads(data.read_text())
+            if isinstance(products, list):
+                spec["products"] = [p for p in products
+                                    if isinstance(p, dict) and p.get("name")]
+        except Exception:
+            pass
+    # Last resort for a lost catalogue: the seeded database the app created.
+    if not spec["products"] and (root / "store.db").exists():
+        try:
+            import sqlite3
+            conn = sqlite3.connect(root / "store.db")
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute("SELECT * FROM products").fetchall()
+            conn.close()
+            spec["products"] = [{"slug": r["slug"], "name": r["name"],
+                                 "description": r["description"], "price": r["price"],
+                                 "currency": r["currency"], "image": r["image"],
+                                 "tags": [t for t in (r["tags"] or "").split(",") if t]}
+                                for r in rows]
+        except Exception:
+            pass
+    main_py = root / "app" / "main.py"
+    if main_py.exists():
+        try:
+            src = main_py.read_text()
+            m = re.search(r'^UPI_ID\s*=\s*"(.*)"\s*$', src, re.M)
+            if m:
+                spec["upi_id"] = m.group(1).replace('\\"', '"')
+            m = re.search(r'^PAYEE_NAME\s*=\s*"(.*)"\s*$', src, re.M)
+            if m:
+                spec["payee_name"] = m.group(1).replace('\\"', '"')
+            m = re.search(r'FastAPI\(title="(.*?)"', src)
+            if m:
+                spec["title"] = m.group(1).replace('\\"', '"')
+                spec["description"] = spec["title"]
+        except Exception:
+            pass
+    return spec
+
+
+def write_provenance(root: Path, spec: dict[str, Any]) -> None:
+    """Record the spec an artifact was built from, so it can be rebuilt faithfully."""
+    d = root / ".silica"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "spec.json").write_text(json.dumps(spec, indent=2), encoding="utf-8")
+
+
 class ToolBuildWebApp(Tool):
     name = "build_web_app"
     description = ("Generate a complete dynamic web application (FastAPI + SQLite) with a "
@@ -290,84 +618,46 @@ class ToolBuildWebApp(Tool):
             "accent": {"type": "string", "description": "Accent colour as a hex code."},
             "free_shipping_over": {"type": "number"},
             "path": {"type": "string", "description": "Output folder. Defaults to 'webapp'."},
+            "accept_payments": {
+                "type": "boolean",
+                "description": ("Embed ordering and UPI payment inlets, using the operator's "
+                                "saved UPI details. Defaults to true when a UPI ID is configured.")},
         },
         "required": ["title", "products"],
     }
     timeout = 60
     environment = "backend"
     tested = True
+    artifact_kind = "fastapi_shop"
+
+    def artifact_root(self, args: dict[str, Any], ctx: ToolContext) -> Any:
+        folder = str(args.get("path") or "webapp").strip("/") or "webapp"
+        root = Path(ctx.workspace) if ctx.workspace else (
+            Path(ctx.data_dir) / "workspaces" / ctx.project_id)
+        return root / folder
 
     async def run(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        title = str(args["title"])[:120]
-        description = str(args.get("description") or title)[:300]
-        currency = str(args.get("currency") or "USD").upper()[:8]
-        accent = str(args.get("accent") or "#3b5bdb")
-        if not re.fullmatch(r"#[0-9a-fA-F]{3,8}", accent):
-            accent = "#3b5bdb"
-        free_over = args.get("free_shipping_over")
-        free_txt = f"{currency} {float(free_over):.0f}" if free_over else "—"
         folder = str(args.get("path") or "webapp").strip("/") or "webapp"
         if ".." in folder:
             return ToolResult(ok=False, error="path must not contain '..'",
                               summary="build_web_app: unsafe path")
 
-        products = args.get("products") or []
-        if not isinstance(products, list) or not products:
-            return ToolResult(ok=False, error="at least one product is required",
-                              summary="build_web_app: no products")
-        rows = []
-        for p in products:
-            if not isinstance(p, dict) or not p.get("name"):
-                return ToolResult(ok=False, error="each product needs a name",
-                                  summary="build_web_app: malformed product")
-            try:
-                price = float(p.get("price", 0))
-            except (TypeError, ValueError):
-                return ToolResult(ok=False, error="product price must be a number",
-                                  summary="build_web_app: bad price")
-            rows.append({"slug": _slug(p["name"]), "name": str(p["name"])[:200],
-                         "description": str(p.get("description", ""))[:2000],
-                         "price": round(price, 2), "currency": currency,
-                         "image": str(p.get("image", ""))[:500],
-                         "tags": [str(t)[:40] for t in (p.get("tags") or [])]})
+        spec, err = build_spec(args, ctx)
+        if err:
+            return ToolResult(ok=False, error=err, summary=f"build_web_app: {err}")
+        rows = spec["products"]
+        upi_id = spec.get("upi_id") or ""
+        payments_note = ("embedded from saved UPI details" if upi_id
+                         else ("disabled by request" if args.get("accept_payments") is False
+                               else "not configured"))
 
         root = Path(ctx.workspace) if ctx.workspace else (
             Path(ctx.data_dir) / "workspaces" / ctx.project_id)
         out = root / folder
-        (out / "app").mkdir(parents=True, exist_ok=True)
-        (out / "templates").mkdir(parents=True, exist_ok=True)
-        (out / "static").mkdir(parents=True, exist_ok=True)
-        (out / "data").mkdir(parents=True, exist_ok=True)
+        for sub in ("app", "templates", "static", "data"):
+            (out / sub).mkdir(parents=True, exist_ok=True)
 
-        subs = {"__TITLE__": title, "__DESCRIPTION__": description, "__ACCENT__": accent,
-                "__FREESHIP__": free_txt, "__CURRENCY__": currency}
-
-        def fill(text: str) -> str:
-            for k, v in subs.items():
-                text = text.replace(k, v)
-            return text
-
-        files: dict[str, str] = {
-            "app/__init__.py": "",
-            "app/main.py": fill(MAIN_PY),
-            "templates/base.html": fill(BASE_HTML),
-            "templates/index.html": fill(INDEX_HTML),
-            "templates/product.html": fill(PRODUCT_HTML),
-            "static/placeholder.svg": PLACEHOLDER_SVG,
-            "data/products.json": json.dumps(rows, indent=2),
-            "requirements.txt": REQUIREMENTS,
-            "render.yaml": fill(RENDER_YAML).replace("__NAME__", _slug(title)),
-            "README.md": (
-                f"# {title}\n\n{description}\n\n"
-                "A dynamic storefront (FastAPI + SQLite).\n\n"
-                "## Run locally\n\n```\npip install -r requirements.txt\n"
-                "uvicorn app.main:app --reload\n```\n\nThen open http://localhost:8000.\n\n"
-                "## Deploy\n\nPush this folder to GitHub, then deploy it on Render with the "
-                "included `render.yaml`, or run the operator's `deploy_render` tool.\n\n"
-                "## Add products\n\nEdit `data/products.json` and restart. The database is "
-                "seeded from it on startup.\n"),
-            ".gitignore": "__pycache__/\n*.pyc\nstore.db\n.env\n",
-        }
+        files = render_site(spec)
         written = []
         for rel, content in files.items():
             target = out / rel
@@ -375,15 +665,86 @@ class ToolBuildWebApp(Tool):
             target.write_text(content, encoding="utf-8")
             written.append({"path": f"{folder}/{rel}", "bytes": len(content)})
 
+        # Record the spec so the artifact can be rebuilt faithfully by the
+        # self-healing loop even if a source file is later lost or corrupted.
+        write_provenance(out, spec)
+
+        features = ["product catalogue in SQLite", "working search",
+                    "server-rendered product pages", "contact form storing messages",
+                    "order records with reference numbers", "UPI payment page",
+                    "sitemap.xml and robots.txt", "schema.org structured data",
+                    "render.yaml for one-step deployment"]
+        # `verified` is left False on purpose. Writing the files is not proof
+        # they work; the orchestrator runs the artifact and only then marks the
+        # step verified. Claiming otherwise here would be a false assurance.
         return ToolResult(
             ok=True,
             output={"path": folder, "files": [w["path"] for w in written],
                     "products": len(rows), "dynamic": True,
-                    "features": ["product catalogue in SQLite", "working search",
-                                 "server-rendered product pages", "contact form storing messages",
-                                 "sitemap.xml and robots.txt", "schema.org structured data",
-                                 "render.yaml for one-step deployment"],
-                    "next_step": "Run push_to_github on this folder, then deploy_render."},
+                    "payments": {"embedded": bool(upi_id), "status": payments_note},
+                    "features": features, "root": str(out)},
             summary=(f"build_web_app: generated a dynamic app with {len(rows)} products "
-                     f"in {folder}/ ({len(written)} files)"),
-            files=written, verified=True)
+                     f"in {folder}/ ({len(written)} files); payments {payments_note}"),
+            files=written, verified=False)
+
+
+class ToolVerifyArtifact(Tool):
+    name = "verify_artifact"
+    description = ("Run a generated web app and check it really works: parse, import, "
+                   "serve, and drive the order flow. Repairs recognised faults and "
+                   "re-runs, bounded. Use after build_web_app to confirm the result "
+                   "before pushing or deploying.")
+    input_schema = {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string",
+                     "description": "Folder of the generated app, relative to the workspace."},
+            "repair": {"type": "boolean",
+                       "description": "Attempt deterministic repairs and re-verify. Default true."},
+        },
+        "required": ["path"],
+    }
+    timeout = 120
+    environment = "backend"
+    tested = True
+
+    async def run(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        import asyncio
+        from ..verify import verify_and_repair_async, verify_fastapi_shop
+        folder = str(args.get("path") or "webapp").strip("/") or "webapp"
+        if ".." in folder:
+            return ToolResult(ok=False, error="path must not contain '..'",
+                              summary="verify_artifact: unsafe path")
+        root = Path(ctx.workspace) if ctx.workspace else (
+            Path(ctx.data_dir) / "workspaces" / ctx.project_id)
+        target = root / folder
+        if not (target / "app" / "main.py").exists():
+            return ToolResult(ok=False, error="no app/main.py found at that path",
+                              summary="verify_artifact: nothing to verify")
+
+        if args.get("repair", True):
+            outcome = await verify_and_repair_async(target, gateway=ctx.gateway)
+            applied = [r.rule for r in outcome.repairs if r.changed]
+            return ToolResult(
+                ok=outcome.ok,
+                output={"verified": outcome.ok, "rounds": outcome.rounds,
+                        "checks": [{"name": c.name, "ok": c.ok, "detail": c.detail}
+                                   for c in outcome.report.checks],
+                        "repairs": applied, "error": outcome.error},
+                error=None if outcome.ok else (outcome.error or "checks failed"),
+                summary=(f"verify_artifact: {'passed' if outcome.ok else 'failed'} "
+                         f"({len(outcome.report.checks)} checks"
+                         + (f", {len(applied)} repair(s): {', '.join(applied)}" if applied else "")
+                         + ")"),
+                verified=outcome.ok)
+
+        report = await asyncio.to_thread(verify_fastapi_shop, target)
+        return ToolResult(
+            ok=report.ok,
+            output={"verified": report.ok,
+                    "checks": [{"name": c.name, "ok": c.ok, "detail": c.detail}
+                               for c in report.checks]},
+            error=None if report.ok else (report.error or "checks failed"),
+            summary=f"verify_artifact: {'passed' if report.ok else 'failed'} "
+                    f"({len(report.checks)} checks)",
+            verified=report.ok)

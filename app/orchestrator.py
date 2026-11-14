@@ -19,6 +19,7 @@ import os
 import re
 import socket
 import time
+from pathlib import Path
 from typing import Any
 
 from .config import Settings
@@ -45,6 +46,9 @@ class Orchestrator:
         self._paused_global = False
         self._task: asyncio.Task | None = None
         self._active: set[str] = set()
+        # Per-step log of what self-repair tried, so the human-action item can
+        # report exactly what happened rather than a bare "it failed".
+        self._repair_log: dict[str, list[str]] = {}
 
     # ---------------- lifecycle ----------------
     async def start(self) -> None:
@@ -154,6 +158,8 @@ class Orchestrator:
         # 2) execute eligible steps
         executed = 0
         stall_guard = 0
+        reactions = 0
+        max_reactions = int(getattr(self.settings, "max_react_steps", 8) or 8)
         while executed < self.settings.max_steps:
             fresh = self.store.get_task(task_id)
             if not fresh:
@@ -191,6 +197,21 @@ class Orchestrator:
                 await self._finish(task_id, failed=True)
                 return
 
+            # The reactive loop: after a real result, let the model look at the
+            # brief and decide whether the remaining plan is still right. Bounded
+            # by max_reactions so it can never run away, and skipped entirely when
+            # the task is already finished or the setting is off.
+            if (getattr(self.settings, "reactive", False) and reactions < max_reactions
+                    and not self.store.all_steps_terminal(task_id)):
+                stop = await self._react(after or fresh, task_id)
+                reactions += 1
+                if stop:
+                    # The model judged the goal met (or not worth more work). Skip
+                    # the steps that never ran so the task can finish cleanly,
+                    # rather than leaving it "running" and being picked up again.
+                    self._skip_pending(task_id, reason="reactive stop")
+                    break
+
         # 3) finish
         if self.store.all_steps_terminal(task_id):
             await self._finish(task_id, failed=self.store.required_step_failed(task_id))
@@ -215,6 +236,115 @@ class Orchestrator:
             return plan2, src2
         return plan, source
 
+    def _skip_pending(self, task_id: str, reason: str) -> int:
+        """Mark not-yet-run steps as skipped so a finished task stays finished.
+
+        Used when the reactive loop stops early: the steps that never ran are
+        recorded as skipped (visible in the ledger and on the phone) rather than
+        left `pending`, which would make the worker pick the task up again.
+        """
+        n = 0
+        for s in self.store.list_steps(task_id):
+            if s["status"] in ("pending", "retrying"):
+                self.store.update_step(s["id"], status="skipped",
+                                       error=f"not run: {reason}",
+                                       finished_at=time.time())
+                n += 1
+        return n
+
+    async def _react(self, task: dict[str, Any], task_id: str) -> bool:
+        """Let the model revise the remaining work in light of a real result.
+
+        Returns True when the loop should stop (the goal is met or the model said
+        so). Every proposed step is validated by `reactive.decide` against the
+        registry and each tool's schema before it is written, so an invalid
+        proposal can never reach execution. The decision and its reason are
+        recorded in the ledger, so the phone can show why the plan changed.
+        """
+        from .reactive import decide
+
+        permissions = self._permissions()
+        try:
+            reaction = await decide(self.store, task, self.registry, permissions,
+                                    self.gateway, self.settings)
+        except Exception as exc:  # noqa: BLE001
+            # The reactive loop is advisory: any failure must leave the original
+            # plan to run, never abort the task.
+            self.store.emit(task["project_id"], task_id, None, "task.react",
+                            summary=f"Reactive loop skipped after an error: {exc}",
+                            level="warning", verification="skipped")
+            return False
+        if reaction.source != "model" or reaction.action == "continue":
+            if reaction.action == "stop":
+                self.store.emit(task["project_id"], task_id, None, "task.react",
+                                summary=f"Reactive loop stopped the task: {reaction.reason or 'goal met'}",
+                                data={"action": "stop", "reason": reaction.reason},
+                                verification="verified")
+                return True
+            return False
+
+        if reaction.action == "stop":
+            self.store.emit(task["project_id"], task_id, None, "task.react",
+                            summary=f"Reactive loop stopped the task: {reaction.reason or 'goal met'}",
+                            data={"action": "stop", "reason": reaction.reason},
+                            verification="verified")
+            return True
+
+        if reaction.action == "insert":
+            fresh = self._dedupe_new_steps(task_id, reaction.steps)
+            if not fresh:
+                self.store.emit(task["project_id"], task_id, None, "task.react",
+                                summary="Reactive loop proposed a step that already "
+                                        "exists; ignoring it",
+                                data={"action": "insert", "deduplicated": True},
+                                level="warning", verification="skipped")
+                return False
+            created = self.store.append_steps(task_id, fresh)
+            self.store.emit(
+                task["project_id"], task_id, None, "task.react",
+                summary=(f"Reactive loop added {len(created)} step(s)"
+                         + (f": {reaction.reason}" if reaction.reason else "")),
+                data={"action": "insert", "reason": reaction.reason,
+                      "steps": [{"title": s["title"], "tool": s["tool"]} for s in created]},
+                verification="pending")
+            return False
+
+        if reaction.action == "revise":
+            fresh = self._dedupe_new_steps(task_id, reaction.steps)
+            dropped = self.store.drop_pending_steps(task_id)
+            created = self.store.append_steps(task_id, fresh)
+            self.store.emit(
+                task["project_id"], task_id, None, "task.react",
+                summary=(f"Reactive loop revised the remaining plan: replaced "
+                         f"{dropped} step(s) with {len(created)}"
+                         + (f" — {reaction.reason}" if reaction.reason else "")),
+                data={"action": "revise", "reason": reaction.reason, "dropped": dropped,
+                      "steps": [{"title": s["title"], "tool": s["tool"]} for s in created]},
+                verification="pending")
+            return False
+
+        return False
+
+    def _dedupe_new_steps(self, task_id: str,
+                          steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Drop proposed steps that duplicate a step already in the task.
+
+        Without this, a model that keeps proposing the same useful-looking step
+        would grow the plan on every reaction. A step is a duplicate when the same
+        tool is called with the same arguments, regardless of its title.
+        """
+        seen = set()
+        for s in self.store.list_steps(task_id):
+            seen.add((s["tool"], json.dumps(s.get("args") or {}, sort_keys=True)))
+        out: list[dict[str, Any]] = []
+        for s in steps:
+            key = (s["tool"], json.dumps(s.get("args") or {}, sort_keys=True))
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(s)
+        return out
+
     def _permissions(self) -> dict[str, bool]:
         perms = self.store.db.get_setting("tool_permissions")
         if not isinstance(perms, dict):
@@ -224,10 +354,12 @@ class Orchestrator:
     async def _run_step(self, task: dict[str, Any], step: dict[str, Any]) -> None:
         tool = self.registry.get(step["tool"])
         if tool is None:
-            self.store.update_step(step["id"], status="failed", error="unknown tool")
-            self.store.emit(task["project_id"], task["id"], step["id"], "step.failed",
-                            tool=step["tool"], summary=f"Unknown tool {step['tool']}",
-                            level="error", verification="failed")
+            # A plan can name a tool that does not exist. Treat that as a
+            # repairable failure rather than a dead end: the model is asked to
+            # re-point the step at a real tool, and the proposal is validated
+            # against the registry before it is substituted.
+            await self._handle_step_failure(task, step, step["tool"],
+                                            f"no tool named {step['tool']!r} in the registry")
             return
 
         # Enforce permissions at execution time as well as at planning time.
@@ -288,11 +420,18 @@ class Orchestrator:
                             data={"generator": generator, "sources": sources},
                             verification="verified")
 
-        timeout = min(tool.timeout, self.settings.tool_timeout * 4)
+        # The outer deadline must not be shorter than the tool's own budget, or the
+        # worker would kill a command the sandbox is still legitimately running.
+        if getattr(tool, "environment", "") == "sandboxed_subprocess":
+            cap = int(getattr(self.settings, "sandbox_command_timeout", 300) or 300) + 30
+        else:
+            cap = self.settings.tool_timeout * 4
+        timeout = min(tool.timeout, cap)
         try:
             result = await asyncio.wait_for(tool.execute(args, ctx), timeout=timeout)
         except asyncio.TimeoutError:
-            self._record_step_failure(task, step, tool.name, f"tool timed out after {timeout}s")
+            await self._handle_step_failure(task, step, tool.name,
+                                            f"tool timed out after {timeout}s")
             return
 
         result_dict = result.to_dict()
@@ -327,8 +466,100 @@ class Orchestrator:
                 confidence="medium", kind="source",
                 limitations="Snippet only; not independently verified.")
 
+        if blocked:
+            # A missing credential is a wait the operator resolves, not a fault to
+            # repair: the tool already queued an action naming what to provide.
+            return
+
         if not result.ok:
-            self._maybe_retry(task, step, tool.name, result.error or "failed")
+            await self._handle_step_failure(task, step, tool.name, result.error or "failed")
+            return
+
+        # A successful build is not the same as a working build. For tools that
+        # declare an artifact kind, run the artifact here, repair it if it
+        # fails, and re-run until it passes or the repair rounds run out. This
+        # is what stops a broken site being reported as done.
+        if result.ok and getattr(tool, "artifact_kind", ""):
+            await self._verify_artifact(task, step, tool, args, ctx, result)
+
+    async def _verify_artifact(self, task: dict[str, Any], step: dict[str, Any],
+                               tool: Tool, args: dict[str, Any], ctx: ToolContext,
+                               result: Any) -> None:
+        """Run the generated artifact, repair it, and record the outcome honestly."""
+        from .verify import verify_and_repair_async
+        root = tool.artifact_root(args, ctx)
+        if root is None or not Path(root).exists():
+            return
+        root = Path(root)
+
+        def on_event(kind: str, data: dict[str, Any]) -> None:
+            if kind == "verify.result":
+                ok = bool(data.get("ok"))
+                summary = "Artifact verified" if ok else "Artifact verification failed"
+                level = "info" if ok else "error"
+                verification = "verified" if ok else "failed"
+            elif kind == "repair.start":
+                summary, level, verification = "Repairing generated artifact", "warning", "pending"
+            elif kind == "repair.result":
+                applied = int(data.get("changed") or 0)
+                summary = (f"Repair applied ({applied} rule(s))" if applied
+                           else "No deterministic rule applied; escalating")
+                level, verification = "info" if applied else "warning", "pending"
+            elif kind == "repair.escalate":
+                summary = "Asking the model to repair the artifact"
+                level, verification = "warning", "pending"
+            elif kind == "repair.model":
+                summary = ("Model repair applied" if data.get("changed")
+                           else "Model repair did not help")
+                level, verification = "info" if data.get("changed") else "warning", "pending"
+            else:
+                summary, level, verification = kind, "info", "pending"
+            self.store.emit(task["project_id"], task["id"], step["id"], f"artifact.{kind}",
+                            tool=tool.name, summary=summary, data=data, level=level,
+                            verification=verification)
+
+        outcome = await verify_and_repair_async(
+            root, gateway=self.gateway, on_event=on_event)
+
+        # Merge the verification result into the step's stored output so the
+        # phone can render it, and set `verified` to the truth.
+        out = result.to_dict()
+        out["verification"] = outcome.to_dict()
+        self.store.update_step(step["id"], output_json=json.dumps(out))
+
+        if outcome.ok:
+            self.store.emit(
+                task["project_id"], task["id"], step["id"], "artifact.verified",
+                tool=tool.name,
+                summary=(f"Verified by running it: {len(outcome.report.checks)} checks passed"
+                         + (f" after {len([r for r in outcome.repairs if r.changed])} repair(s)"
+                            if outcome.repairs else "")),
+                data={"checks": [c.name for c in outcome.report.checks],
+                      "repairs": [r.rule for r in outcome.repairs if r.changed]},
+                verification="verified")
+        else:
+            # Do not let an unverified artifact pass as done: that would let the
+            # push and deploy steps run against a broken build. Mark the step
+            # failed so its dependents are held, and queue an action for the
+            # operator naming exactly what did not pass.
+            reason = outcome.error or "one or more checks failed"
+            self.store.update_step(step["id"], status="failed",
+                                   error=f"artifact not verified: {reason}")
+            self.store.emit(
+                task["project_id"], task["id"], step["id"], "artifact.unverified",
+                tool=tool.name, level="error", verification="failed",
+                summary=f"Could not verify the generated artifact: {reason}",
+                data=outcome.to_dict())
+            self.store.add_human_action(
+                task["project_id"], task_id=task["id"],
+                title="Generated artifact failed its checks",
+                description=(f"The {tool.name} step ran, but running the result failed: "
+                             f"{reason}. It has not been reported as working, and the "
+                             "steps that deploy it are held."),
+                why="The app only marks generated work verified after running it. This one did not pass.",
+                next_step="Review the artifact checks in the activity ledger, then Retry the task.",
+                risk="Deploying an unverified artifact could expose the fault publicly.",
+                est_cost="Free.")
 
     def _record_tool_disabled(self, task: dict[str, Any], step: dict[str, Any],
                               tool: Tool) -> None:
@@ -365,24 +596,116 @@ class Orchestrator:
                         tool=tool, summary=f"{tool} failed: {error}", level="error",
                         verification="failed", retry=step["attempts"])
 
-    def _maybe_retry(self, task: dict[str, Any], step: dict[str, Any],
-                     tool: str, error: str) -> None:
-        attempts = step["attempts"]
-        if attempts < 2:
-            self.store.update_step(step["id"], status="retrying")
-            self.store.emit(task["project_id"], task["id"], step["id"], "step.retry",
-                            tool=tool, summary=f"Retrying {tool} (attempt {attempts + 2})",
-                            level="warning", retry=attempts + 1, verification="pending")
-        else:
-            self.store.emit(task["project_id"], task["id"], step["id"], "step.gave_up",
-                            tool=tool, summary=f"Gave up on {tool} after {attempts + 1} attempts: {error}",
-                            level="error", retry=attempts + 1, verification="failed")
+    async def _handle_step_failure(self, task: dict[str, Any], step: dict[str, Any],
+                                   tool: str, error: str) -> None:
+        """Diagnose a failed step and try to solve it before giving up.
+
+        The order mirrors the artifact ladder: classify the failure, then act on
+        the cheapest fix. A transient error is retried after a backoff; a bad
+        argument list or an unusable tool is repaired by the model (arguments
+        validated against the tool's schema, tool name validated against the
+        registry) and retried with the corrected step. Only when nothing works
+        does the step fail, and then the queued action carries the diagnosis.
+        """
+        from .recovery import classify_failure
+
+        diag = classify_failure(tool=tool, error=error,
+                                known_tools=self.registry.names())
+        self.store.emit(task["project_id"], task["id"], step["id"], "step.diagnosed",
+                        tool=tool, summary=f"{tool} failed ({diag.category}): {diag.reason}",
+                        data=diag.to_dict(), level="warning", verification="pending")
+
+        # A missing credential is not a failure the app should fight: the tool has
+        # already queued an action naming what to provide.
+        if diag.category in ("transient", "bad-args", "unknown-tool", "tool-error"):
+            if await self._attempt_step_repair(task, step, tool, diag, error):
+                return
+
+        # No repair worked: record the failure with the diagnosis attached, and
+        # leave a human-action item that explains what was tried.
+        self._record_step_failure(task, step, tool, error)
+        self.store.update_step(
+            step["id"],
+            output_json=json.dumps({"diagnosis": diag.to_dict(),
+                                    "attempted": self._repair_log.get(step["id"], [])}))
+        self.store.add_human_action(
+            task["project_id"], task_id=task["id"],
+            title=f"Step could not be completed automatically: {step.get('title')}",
+            description=(f"The step '{step.get('title')}' (tool: {tool}) failed and the app "
+                         f"could not fix it on its own.\n\nDiagnosis: {diag.category} — {diag.reason}"
+                         + (f"\n\nWhat was tried: {'; '.join(self._repair_log.get(step['id'], []))}"
+                            if self._repair_log.get(step["id"]) else "")),
+            why="The app tried to repair this step itself and could not, so it needs you.",
+            next_step=("Review the step in the activity ledger, adjust the project's inputs, "
+                       "then press Retry on this task."),
+            risk="A step left uncompleted may leave the report or deliverable incomplete.",
+            est_cost="Free.")
+
+    async def _attempt_step_repair(self, task: dict[str, Any], step: dict[str, Any],
+                                   tool: str, diag: Any, error: str) -> bool:
+        """Try to repair a failed step. Returns True if the step was re-queued.
+
+        At most `max_step_repairs` model-assisted repairs per step, and a
+        transient error gets a single backoff retry. Every attempt is logged so
+        the human-action item can say exactly what was tried.
+        """
+        log = self._repair_log.setdefault(step["id"], [])
+        used = int(step.get("attempts") or 0)
+        max_repairs = int(getattr(self.settings, "max_step_repairs", 2) or 2)
+
+        if diag.retryable and used == 0:
+            from .recovery import backoff_seconds
+            wait = backoff_seconds(1)
+            log.append(f"transient error; retrying after {wait:.0f}s")
+            self.store.emit(task["project_id"], task["id"], step["id"], "step.repair",
+                            tool=tool, summary=f"Transient failure; retrying in {wait:.0f}s",
+                            data={"category": diag.category}, level="warning",
+                            verification="pending")
+            await asyncio.sleep(wait)
+            # Count the retry so a permanently-flaky tool cannot loop forever.
+            self.store.update_step(step["id"], status="pending", error=None, attempts=used + 1)
+            return True
+
+        if diag.repairable and used < max_repairs and self.gateway is not None:
+            from .recovery import repair_step
+            new_tool, new_args, err = await repair_step(step, diag, self.registry, self.gateway)
+            if err:
+                log.append(f"model repair failed: {err}")
+                self.store.emit(task["project_id"], task["id"], step["id"], "step.repair_failed",
+                                tool=tool, summary=f"Could not repair the step: {err}",
+                                level="warning", verification="pending")
+                return False
+            # The repair is validated, so it is safe to substitute and re-run.
+            self.store.emit(task["project_id"], task["id"], step["id"], "step.repaired",
+                            tool=new_tool,
+                            summary=(f"Repaired the step: now {new_tool}"
+                                     if new_tool != tool else "Repaired the step's arguments"),
+                            data={"tool": new_tool, "args": new_args, "reason": diag.reason},
+                            level="info", verification="pending")
+            log.append(f"model supplied {'tool ' + new_tool if new_tool != tool else 'corrected arguments'}")
+            self.store.update_step(step["id"], status="pending", error=None, attempts=used + 1)
+            # Persist the corrected tool/args so the next eligibility pass runs them.
+            self._apply_step_repair(step["id"], new_tool, new_args)
+            return True
+
+        log.append(f"no repair available (category={diag.category}, attempts={used})")
+        return False
+
+    def _apply_step_repair(self, sid: str, tool: str, args: dict[str, Any]) -> None:
+        """Write a validated (tool, args) repair back onto the step row."""
+        self.store.db.execute(
+            "UPDATE steps SET tool=?, args_json=? WHERE id=?",
+            (tool, json.dumps(args), sid))
 
     async def _finish(self, task_id: str, failed: bool) -> None:
         task = self.store.get_task(task_id)
         if not task:
             return
         steps = self.store.list_steps(task_id)
+        # The step ids are unique, so dropping their logs now cannot lose data for
+        # any other task; it just keeps the in-memory map from growing without bound.
+        for s in steps:
+            self._repair_log.pop(s["id"], None)
         done = [s for s in steps if s["status"] == "done"]
         failed_steps = [s for s in steps if s["status"] == "failed"]
         blocked_steps = [s for s in steps if s["status"] == "blocked"]

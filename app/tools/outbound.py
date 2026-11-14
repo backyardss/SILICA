@@ -234,7 +234,8 @@ class ToolPurchaseOrder(Tool):
     name = "purchase_order"
     description = ("Prepare a purchase order with itemised quantities, unit costs, "
                    "shipping and a total, checked against a budget ceiling you supply. "
-                   "Produces the order document only; it cannot move money.")
+                   "Produces the order document only. It never pays money out: this tool "
+                   "does not move funds in any direction.")
     input_schema = {
         "type": "object",
         "properties": {

@@ -42,15 +42,27 @@ something you have not set up yet, it says exactly what is missing.
 
 
 ------------------------------------------------------------------
-2. WHAT IT IS NOT
+2. WHAT IT WILL NOT DO ON ITS OWN
 ------------------------------------------------------------------
 
+Nothing below is impossible. Each one is a real capability that is
+switched OFF until you turn it on and approve the specific action. That
+is the whole point: consent, not refusal.
+
   - It is not a chatbot. It does not chat for fun.
-  - It does not spend money. Ever. It cannot buy anything. Any tool that
-    could cost money is switched off and stays off until you turn it on.
-  - It does not sign contracts or send messages for you.
+  - It will not spend money on its own. It can prepare a purchase order
+    and it can take payment IN (see section 10), but it will never pay
+    money out, buy inventory, or run a paid ad without you enabling the
+    tool, supplying the credential, and approving that step.
+  - It will not publish a website, send an email, or register a company
+    on its own. Each of those is a real tool, off by default, and it
+    stops for your approval every single time.
   - It does not run by itself on your phone. See the next section -
     this matters.
+
+If you enable one of these and approve a step, it really does the work.
+If the credential it needs is missing, it says exactly what is missing
+instead of pretending.
 
 
 ------------------------------------------------------------------
@@ -303,6 +315,13 @@ tells you what to add.
 
   Build a website     Works with no setup. It writes a real, runnable site
                       (pages, search, a contact form, a sitemap) as files.
+
+  Take payment        Enter your UPI ID once in Settings, under "Accept
+                      payments (UPI)". The agent then embeds an order form
+                      and a pay page into any site it builds, so buyers pay
+                      you directly. Editing the UPI ID needs a password you
+                      set, so nobody else can redirect your money. Money
+                      only ever comes IN. Nothing here pays money out.
 
   Put code on GitHub  Needs a GITHUB_TOKEN. Without it, the step waits.
 

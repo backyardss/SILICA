@@ -66,6 +66,7 @@ class SettingsUpdate(BaseModel):
     default_provider: str | None = None
     tool_permissions: dict[str, bool] | None = None
     privacy_minimize_payloads: bool | None = None
+    reactive: bool | None = None
     retention_hours: int | None = Field(default=None, ge=1, le=24 * 365)
 
 
@@ -74,6 +75,9 @@ class SecretUpdate(BaseModel):
 
     groq_api_key: str | None = Field(default=None, max_length=400)
     gemini_api_key: str | None = Field(default=None, max_length=400)
+    cerebras_api_key: str | None = Field(default=None, max_length=400)
+    github_models_token: str | None = Field(default=None, max_length=400)
+    mistral_api_key: str | None = Field(default=None, max_length=400)
     openrouter_api_key: str | None = Field(default=None, max_length=400)
     openai_api_key: str | None = Field(default=None, max_length=400)
     openai_base_url: str | None = Field(default=None, max_length=400)
@@ -84,3 +88,22 @@ class SecretUpdate(BaseModel):
 class ModelProbe(BaseModel):
     provider: str | None = None
     prompt: str = Field(default="Reply with the single word: ready", max_length=2000)
+
+
+class PaymentSetup(BaseModel):
+    """First-time UPI setup. The password is stored only as a PBKDF2 hash."""
+
+    upi_id: str = Field(min_length=3, max_length=100)
+    password: str = Field(min_length=6, max_length=200)
+    payee_name: str = Field(default="", max_length=80)
+    currency: str = Field(default="INR", max_length=3)
+
+
+class PaymentChange(BaseModel):
+    """Any later change to the UPI ID or password. Current password always required."""
+
+    current_password: str = Field(min_length=1, max_length=200)
+    upi_id: str | None = Field(default=None, max_length=100)
+    new_password: str | None = Field(default=None, max_length=200)
+    payee_name: str | None = Field(default=None, max_length=80)
+    currency: str | None = Field(default=None, max_length=3)

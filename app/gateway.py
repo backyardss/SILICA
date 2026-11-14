@@ -123,9 +123,18 @@ class ModelGateway:
             "gemini": ProviderSpec(
                 "gemini", "https://generativelanguage.googleapis.com/v1beta/openai",
                 s.gemini_model, s.gemini_api_key, quality=90),
+            "cerebras": ProviderSpec(
+                "cerebras", "https://api.cerebras.ai/v1", s.cerebras_model,
+                s.cerebras_api_key, quality=85),
+            "github": ProviderSpec(
+                "github", "https://models.inference.ai.azure.com", s.github_models_model,
+                s.github_models_token, quality=82),
             "groq": ProviderSpec(
                 "groq", "https://api.groq.com/openai/v1", s.groq_model, s.groq_api_key,
                 reasoning=True, quality=80),
+            "mistral": ProviderSpec(
+                "mistral", "https://api.mistral.ai/v1", s.mistral_model,
+                s.mistral_api_key, quality=75),
             "openrouter": ProviderSpec(
                 "openrouter", "https://openrouter.ai/api/v1", s.openrouter_model,
                 s.openrouter_api_key, quality=70),
@@ -156,6 +165,19 @@ class ModelGateway:
         ]
 
     # ---- core call -------------------------------------------------------
+    @staticmethod
+    def _order_for_tier(specs: list[ProviderSpec], tier: str) -> list[ProviderSpec]:
+        """Order providers for the requested tier.
+
+        "strong" (default) keeps quality order: the best available model first.
+        "cheap" puts keyless providers ahead of keyed ones, so a mechanical call
+        does not spend a paid key when a free provider can do the job. The set of
+        providers is unchanged in both cases - only the order differs.
+        """
+        if tier == "cheap" and len(specs) > 1:
+            return sorted(specs, key=lambda p: (not p.keyless, -p.quality))
+        return specs
+
     async def complete(
         self,
         messages: list[dict[str, str]],
@@ -165,10 +187,17 @@ class ModelGateway:
         json_mode: bool = False,
         provider: str | None = None,
         retries: int = 3,
+        tier: str = "strong",
     ) -> Completion:
         specs = self.providers()
         if provider:
             specs = [p for p in specs if p.name == provider] or specs
+        # Task-tier routing. "strong" is the default: the best available model,
+        # for planning, reasoning and report writing. "cheap" puts keyless and
+        # free providers first, for mechanical calls (extraction, formatting,
+        # classification) that should not spend a paid key. Neither tier changes
+        # which providers are reachable, only the order they are tried in.
+        specs = self._order_for_tier(specs, tier)
         if not specs:
             raise ModelError(
                 "No model provider is configured. Add a key in Settings or enable the "

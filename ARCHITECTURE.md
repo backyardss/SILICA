@@ -199,8 +199,9 @@ generated repository and service a stable identifier.
 
 1. **Deterministic code** for all arithmetic, validation, formatting, and the financial model.
 2. **Keyless free API — Pollinations** as the default provider (zero configuration).
-3. **Optional user-configured OpenAI-compatible providers** (Groq, Gemini OpenAI-compat, OpenRouter,
-   OpenAI, or any base URL) via Settings; credentials stored **server-side only**.
+3. **Optional user-configured OpenAI-compatible providers** (Groq, Gemini OpenAI-compat, Cerebras,
+   GitHub Models, Mistral, OpenRouter, OpenAI, or any base URL) via Settings; credentials stored
+   **server-side only**.
 4. **No** undocumented endpoints, no login bypass, no rate-limit evasion, no paid usage without
    explicit authorisation.
 
@@ -208,6 +209,19 @@ The gateway provides: provider abstraction, task-specific model selection, struc
 validation, timeouts, bounded retries, rate-limit handling, fallback, availability checks, usage
 tracking, backend-only credentials, and clear unavailability errors. **If no provider is
 available, the task is preserved and the limitation is reported — never fabricated.**
+
+Providers are ordered by the free-tier capability of their model (a 120B open model writes better
+reports than a 20B keyless one). Only providers that can actually be called are in the pool: keyless,
+or holding a key. **Task-tier routing** (`tier="strong"` by default, `tier="cheap"` for mechanical
+calls) reorders the same pool so that extraction, formatting and classification prefer keyless
+providers and do not spend a paid key, while planning and report writing use the strongest available
+model. The set of providers is never changed by the tier — only the order they are tried in.
+
+**Verified free, OpenAI-compatible options** (base URLs checked against official docs, 2026-11-13):
+Cerebras (`https://api.cerebras.ai/v1`), Groq (`https://api.groq.com/openai/v1`), Mistral
+(`https://api.mistral.ai/v1`), GitHub Models (`https://models.inference.ai.azure.com`, any GitHub
+token with `models:read` — the app reuses `GITHUB_TOKEN` if present), Gemini OpenAI-compat, and
+OpenRouter. Each is tried only when a key is present, so adding a key is the whole setup.
 
 ### 2.6 Security boundaries
 
@@ -222,9 +236,22 @@ available, the task is preserved and the limitation is reported — never fabric
 - Consequential external actions (spend money, purchase, sign, send, publish, delete, change
   security, legal/financial commitments) run only with explicit human permission: the tool is off
   until enabled in Settings, and each action pauses for approval showing exactly what it will do.
-  With permission the agent performs the action for real. It never moves money — `purchase_order`
+  With permission the agent performs the action for real. Money is one-directional by design: it can
+  accept payment *in* (the operator's UPI details), and it never pays money *out* — `purchase_order`
   produces an order document for the operator to pay.
 - Global pause + per-task cancel; export and delete workflows.
+
+**Payment intake (UPI).** The operator stores one UPI ID in Settings, behind a password
+(`app/payments.py`). It is the single setting that can misdirect money, so it is write-protected:
+`POST /api/payments/setup` works once, and every later change goes through
+`POST /api/payments/change`, which requires the current password even inside an authenticated
+session. The password is stored only as a PBKDF2-HMAC-SHA256 hash with a random salt; the API
+returns a masked ID (`an••••@okhdfcbank`) and never the full value. Read access needs no password,
+because the agent must be able to *use* the ID. `build_web_app` reads it and embeds an order form
+and a pay page into generated sites: the buyer places an order (recorded with a reference), then
+pays via a `upi://pay?pa=…&am=…` deep link or a locally generated SVG QR (segno — no third party
+sees the UPI ID). The generated site never touches funds; it records the order and the buyer's own
+"I have paid" claim. Nothing in the app can move money *out*.
 
 ### 2.7 Hosting choices and documented limitations
 
@@ -255,14 +282,126 @@ Hugging Face Spaces, or a home machine/VPS.
 | Optional paid model APIs | $0 unless the user enables them |
 | **Total** | **$0** for the default configuration |
 
-### 2.9 Remaining external dependencies
+### 2.10 Self-healing: verify and repair generated artifacts
+
+Writing generated files is not the same as producing working ones. A model can emit Python that
+does not parse, an order flow that trusts a buyer-supplied price, or a handler that crashes on
+malformed input. The app therefore treats "the build tool returned ok" as a claim, not a fact.
+
+**What runs.** `app/verify.py` executes the generated FastAPI app in-process with `TestClient` and
+drives real requests. The checks are grouped and cover the whole surface, not one happy path:
+structure (every required file present, non-empty, `products.json` valid with numeric prices),
+syntax and import, core (home and health render, a product is orderable), pages (product page,
+unknown-product 404, search, contact form saves and validates), orders (price not
+buyer-controllable, references unique, unknown product rejected, malformed and empty input do not
+500), SEO (`sitemap.xml` well formed, `robots.txt` present), and payments (pay page renders,
+unknown reference 404). Each is a named check with a pass/fail and a short reason.
+
+**How it repairs.** Repairs climb a ladder and stop as soon as one works:
+
+1. **Surgical rules** — deterministic, keyed to an exact failure: re-quote a broken string literal,
+   price from the catalogue instead of the request, reject an unknown product, restore a missing or
+   empty template file, rebuild a corrupt `products.json` from the seeded database.
+2. **Regenerate** — a storefront is a template instance, so one corrupted beyond a surgical fix is
+   re-rendered from the canonical templates in `tools/webapp.py`. The values come from the artifact's
+   own provenance file (`.silica/spec.json`, written at build time) or read back from its files, so
+   regeneration cannot invent a price or drop a product. If the catalogue cannot be recovered at all,
+   regeneration refuses rather than wiping the site.
+3. **Model-assisted** — for a fault no rule recognises and regeneration does not clear, the model is
+   asked for a minimal patch. It returns a JSON map of files to new contents; each file is validated
+   before it is written (Python must parse, JSON must parse, the path must stay inside the artifact)
+   and a patch that does not clear its check is not kept.
+
+**Where it hooks in.** `Tool` declares an `artifact_kind` and returns the artifact's root. After any
+such step succeeds, the orchestrator runs verify-and-repair before the step can count as done. If it
+cannot be verified, the step is marked failed, its dependents (push, deploy) are held, and a
+human-action item records exactly what did not pass. `verify_artifact` is also a tool in its own
+right, and a required step in the `web_build` plan between build and push.
+
+**Fix intervals.** `app/watchdog.py` re-verifies artifacts on a timer (`WATCHDOG_INTERVAL`, default
+300s) so a regression introduced after a clean build is caught by the app. It fingerprints each
+artifact and skips unchanged healthy ones, repairs what it can through the same ladder (including
+model escalation), records every outcome in the ledger, and queues one action per failing site.
+Status is at `GET /api/watchdog`; `POST /api/watchdog/run` sweeps immediately. The Settings screen
+shows the state and offers a manual run.
+
+**Measured result.** Against a matrix of fourteen injected faults (buyer-controlled price,
+un-rejected unknown product, broken health, crashing home page, deleted template, emptied or corrupt
+`products.json`, removed route, lost form validation, non-unique order references, deleted
+`render.yaml`, non-404 pay page, corrupted `main.py`, non-numeric price), the app **caught 14/14 and
+repaired 14/14 with no human and no model**. The model rung is exercised separately with a stub
+gateway, and its patch validator is unit-tested against path traversal, disallowed paths, invalid
+Python, invalid JSON, and no-op patches — all rejected.
+
+### 2.11 Self-repair: diagnosing and fixing a failed step
+
+The artifact loop fixes generated code. A second ladder in `app/recovery.py` handles the other half
+of "don't just park failures on the operator": a step that failed for a reason that is not the
+artifact. Left alone, the orchestrator used to retry blindly twice and give up. It now classifies
+the failure and acts on the cheapest fix:
+
+| Category | What it means | What the app does |
+|---|---|---|
+| `transient` | timeout, 429, 502/503/504, connection reset, "try again" | waits a bounded backoff and retries the same call once |
+| `bad-args` | the tool rejected its arguments (schema, required, malformed) | asks the model for corrected arguments, validates them against the tool's own schema, and re-runs |
+| `unknown-tool` | the plan named a tool that is not in the registry | asks the model to re-point the step at a real tool, validated against the registry |
+| `tool-error` | the tool raised | asks the model for corrected arguments or a different tool |
+
+The model never runs a tool. It proposes a `(tool, args)` pair; the orchestrator validates the tool
+name against the registry and the arguments against that tool's schema, then substitutes them onto
+the step and re-runs it for real. Repairs are bounded by `MAX_STEP_REPAIRS` (default 2). Only when
+every repair fails does the step end up failed — and the human-action item then carries the
+diagnosis and a log of exactly what was tried, rather than a bare "it failed". A missing credential
+is not fought at all: it stays a `blocked` wait, because the tool has already queued the action that
+names what to provide.
+
+### 2.12 Adaptive execution: the running brief and the reactive loop
+
+A plan-then-execute agent commits to a plan written before any evidence existed, and forgets what it
+learned between steps. Two components close that gap, both off the critical path so the cheap
+deterministic run stays the default.
+
+**The running brief** (`app/brief.py`) compiles the durable record — goal, plan progress, distinct
+sources with the claim each supports, the numbers the `calc`/`business_model` tools actually computed,
+failed and blocked steps, and the open human actions — into one small, hard-capped block. It is
+context, not a transcript: `MAX_SOURCES`/`MAX_COMPUTED`/`MAX_BRIEF_CHARS` bound its size, because it
+is prepended to a model call. It is deterministic and side-effect free.
+
+**The reactive loop** (`app/reactive.py`) gives the model one bounded decision after each real
+result, with the brief as context:
+
+| Decision | Effect |
+|---|---|
+| `continue` | the remaining plan still fits; run the next eligible step |
+| `insert` | add up to 3 new steps now (e.g. chase a source that just surfaced) |
+| `revise` | replace the *un-run* plan with a better one |
+| `stop` | the goal is met, or more work would not change the answer — skip the rest and finish |
+
+Safety properties, which are why this is a separate, testable module:
+
+- **The model never runs a tool.** It returns a decision; every proposed step is validated against
+  the registry and that tool's own argument schema before anything is written — exactly as the planner
+  does. An invalid proposal is dropped, not executed.
+- **Effects are not granted here.** An inserted or revised step using an effectful tool still hits the
+  same approval gate, because approval is enforced at execution time in the orchestrator.
+- **It cannot run away.** Bounded by the task's step budget *and* by `MAX_REACT_STEPS`; a repeated
+  proposal is deduplicated by `(tool, args)` so the plan cannot grow on every reaction.
+- **It cannot break a task.** Any failure in the loop (unreachable provider, bad JSON) leaves the
+  original plan to run and records a `task.react` event — it is advisory, never load-bearing.
+- **Off by default** (`REACTIVE=0`); toggled in Settings and persisted.
+
+Every decision and its reason is written to the ledger as a `task.react` event, so the phone can show
+*why* the plan changed. Live-verified: a stub model returning `insert` produced exactly one added
+step followed by deduped no-ops, and the task completed.
+
+### 2.13 Remaining external dependencies
 
 - A host account (Render/HF/Fly) **or** any always-on machine, for permanent deployment.
 - Optional: a model provider key for higher quality/limits (the app works without one).
 - Optional: an OpenAlex free key to raise the shared search budget.
 - No payment method is required for the default configuration.
 
-### 2.10 First implementation milestone
+### 2.12 First implementation milestone
 
 **Milestone 1 — minimum complete product:** a phone-accessible PWA that accepts a command, runs a
 real multi-step task through the orchestrator with a real tool and a real model call, records the
