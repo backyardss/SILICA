@@ -190,6 +190,14 @@ otherwise block-buffered when redirected to a file.
   no approval, because the check read the attribute raw. `app/autonomy.py` now treats an
   undeclared consequence on an `effects=True` tool as `reversible`, and an unrecognised
   value as `consequential`. Silence about an effect is never consent to take it.
+- The free DDGS search backends latch onto the *first* word of a query and ignore the rest:
+  "subscription newsletter Indian personal finance" returns the dictionary page for
+  "subscription". Every `_simplify_queries` variant truncated from the front, so all of them
+  kept the latching word and the retry could never escape it. The retry list now also tries
+  variants with the leading word dropped. The backends are still weak on some topics
+  (personal-finance newsletters returned 0 usable pages from 32 raw results); `search_web`
+  correctly reports "no usable evidence" rather than recording an unrelated page. A better
+  keyless provider is the real fix.
 
 ## Operator autonomy
 
