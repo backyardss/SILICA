@@ -269,14 +269,25 @@ def _simplify_queries(query: str) -> list[str]:
     variants below drop words that carry no search value and try progressively
     shorter, more literal phrasings. The original query is never repeated, so a
     failed search does not simply retry itself.
+
+    A further observed failure is that the latch is positional: the backend
+    matches the *first* word and ignores the rest, so "subscription newsletter
+    Indian personal finance" returns the dictionary page for "subscription".
+    Truncating from the front never escapes that, so a variant with the leading
+    word removed is tried too.
     """
     words = [w for w in re.findall(r"[A-Za-z0-9][A-Za-z0-9'&-]*", query)
-             if w.lower() not in _STOPWORDS and w.lower() not in _GENERIC_TERMS]
+             if len(w) >= 3
+             and w.lower() not in _STOPWORDS and w.lower() not in _GENERIC_TERMS]
     variants: list[str] = []
     if len(words) >= 2:
         variants.append(" ".join(words[:4]))
     if len(words) >= 3:
         variants.append(" ".join(words[:3]))
+    # Drop the leading word, which is what the backend latches onto.
+    if len(words) >= 3:
+        variants.append(" ".join(words[1:4]))
+        variants.append(" ".join(words[1:3]))
     if len(words) >= 2:
         variants.append(" ".join(words[:2]))
     seen: set[str] = set()

@@ -2252,3 +2252,22 @@ def test_lease_outlasts_a_slow_step():
     assert orch._lease() == 60
     s.lease_seconds = 0
     assert orch._lease() == 600
+
+
+def test_search_retries_drop_the_latching_leading_word():
+    """A failed search must escape a backend that latches onto the first word.
+
+    "subscription newsletter Indian personal finance" comes back as the
+    dictionary page for "subscription": the backend matches the leading word and
+    ignores the rest. Every truncating variant kept that word, so the retry never
+    escaped it. At least one variant must drop it.
+    """
+    from app.tools.research import _simplify_queries
+
+    variants = _simplify_queries(
+        "subscription newsletter Indian personal finance competitors")
+    assert variants, "expected retry variants"
+    assert any("subscription" not in v for v in variants), variants
+    # Never just repeat the query, and never emit a duplicate.
+    assert "subscription newsletter Indian personal finance competitors" not in variants
+    assert len(variants) == len(set(variants))
