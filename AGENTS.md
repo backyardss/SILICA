@@ -270,3 +270,50 @@ Then check `pgrep -af "serve.sh|uvicorn app.main"` shows exactly one of each.
 deliberately avoided: a cache-first shell keeps serving an old interface after an
 update. Bump the `CACHE` constant (`operator-shell-vN`) when changing the shell so
 clients drop the old cache on activate. API traffic is never cached.
+
+## Credentials (per project and account-wide)
+
+`app/credentials.py` holds a named-secret store with two scopes, resolved in order
+`project -> global -> process environment`. A project value wins so one project's SMTP
+account or publishing token is never used for another. The environment stays last so a
+host-injected variable still works when nothing was set in the app.
+
+- Encryption is stdlib-only (no `cryptography` in this image). The key is derived from
+  `OPERATOR_TOKEN`, so a copy of the database alone does not reveal the secrets. Change
+  `OPERATOR_TOKEN` and previously stored credentials no longer decrypt; re-enter them.
+- Values are write-only over the API. `status()` returns only `set`, `source` and a
+  masked `hint`; a secret is never sent back to the client. Tests assert this.
+- The catalog lives in `CATALOG` (29 entries), each with `scope`, `group`, `free` and a
+  `help` line. Model-provider keys are `global`; email/shop/publishing keys are `project`.
+- API: `GET /api/credentials`, `GET|POST /api/projects/{id}/credentials`,
+  `DELETE /api/credentials/{key}`. A project write needs an `X-Project-Id` header.
+  Setting a global model key also applies it to the live `Settings` object so the
+  gateway picks it up without a restart.
+- Tools read through `ctx.credential(name)` (`app/tools/base.py`), which asks the store
+  first and falls back to `os.environ`.
+- UI: a collapsed card in the project workspace (per project) and one in Settings
+  (account-wide). `renderCredentials(root, projectId)` drives both; `projectId` null
+  means the account-wide page.
+
+## Frontend: one global scope across three scripts
+
+`db.js`, `api.js` and `app.js` are classic scripts sharing a single global scope. A
+`const` declared in two of them makes the *later* file throw `SyntaxError` and never
+run, with no error in the page body. This bit the project once: `api.js` and `app.js`
+both declared `const API`, so the entire frontend silently did nothing in a browser.
+`api.js` now exposes `const api` and assigns `window.OperatorAPI`. Keep exactly one
+global name per file; check with a quick duplicate-declaration scan before shipping.
+
+Guard every `getElementById`-style binding when the element may not exist in
+`index.html`. `bindGlobal()` bound `#sync-now`, which is not in the markup, and threw
+before the later bindings ran.
+
+## GitHub remote for this project
+
+The `cons` remote (`https://github.com/anhsul-web/Cons.git`) is not writable: it returns
+`404` as a repo and `403 Write access to repository not granted` on push, so `Cons` does
+not exist or the token has no access. The provided `GITHUB_TOKEN` belongs to
+`anhsul-web` and can only push to five existing **public** repos
+(`content-ops-starter`, `Go`, `New-both`, `Prototype-`, `Unicontrol-`); it cannot create
+repos (`Resource not accessible by integration`). Publishing this private platform to a
+public repo is a disclosure, so it is not done without explicit approval.

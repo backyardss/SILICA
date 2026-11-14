@@ -12,7 +12,7 @@
  * Cache-first here would keep serving an old interface after an update, which is
  * exactly the failure this avoids.
  */
-const CACHE = "operator-shell-v3";
+const CACHE = "operator-shell-v4";
 const SHELL = [
   "/",
   "/static/css/app.css",
