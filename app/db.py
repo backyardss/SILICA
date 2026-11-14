@@ -19,7 +19,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     error TEXT,
     result_summary TEXT,
     approval_reason TEXT,
+    origin TEXT NOT NULL DEFAULT 'operator',
     lease_owner TEXT,
     lease_expires REAL,
     created_at REAL NOT NULL,
@@ -215,6 +216,14 @@ class Database:
 
     def _migrate_additive(self, from_version: int) -> None:
         """Additive-only migrations. Existing rows are never dropped."""
+        # `origin` records whether a task was submitted by the operator or queued
+        # by the continuation loop, so the continuation budget can be counted and
+        # the phone can label a self-directed task honestly.
+        tcols = {r["name"] for r in
+                 self._conn.execute("PRAGMA table_info(tasks)").fetchall()}
+        if "origin" not in tcols:
+            self._conn.execute(
+                "ALTER TABLE tasks ADD COLUMN origin TEXT NOT NULL DEFAULT 'operator'")
         cols = {r["name"] for r in
                 self._conn.execute("PRAGMA table_info(steps)").fetchall()}
         if "optional" not in cols:

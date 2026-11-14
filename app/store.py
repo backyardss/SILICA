@@ -69,18 +69,20 @@ class Store:
 
     # ---------------- tasks ----------------
     def create_task(self, project_id: str, command: str, kind: str = "general",
-                    priority: int = 5, task_id: str | None = None) -> dict[str, Any]:
+                    priority: int = 5, task_id: str | None = None,
+                    origin: str = "operator") -> dict[str, Any]:
         tid = task_id or new_id("tsk")
         now = _now()
         self.db.insert("tasks", {
             "id": tid, "project_id": project_id, "command": command, "kind": kind,
             "state": "queued", "priority": priority, "plan_json": None,
             "current_step": 0, "error": None, "result_summary": None,
-            "approval_reason": None, "lease_owner": None, "lease_expires": None,
-            "created_at": now, "updated_at": now,
+            "approval_reason": None, "origin": origin, "lease_owner": None,
+            "lease_expires": None, "created_at": now, "updated_at": now,
         })
+        label = "Task queued" if origin == "operator" else "Follow-up queued by the agent"
         self._emit(project_id, tid, None, "task.created",
-                   summary=f"Task queued: {command[:160]}")
+                   summary=f"{label}: {command[:160]}")
         return self.get_task(tid)
 
     def get_task(self, tid: str) -> dict[str, Any] | None:

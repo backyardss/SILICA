@@ -70,12 +70,31 @@ class Settings:
     tool_timeout: int = 60
     require_approval_for_effects: bool = True
 
+    # How much the operator may do without asking, per task.
+    #   report - gather evidence and produce a report; never act outside the app.
+    #   assist - report, plus reversible actions (build, publish, deploy) once the
+    #            tool is enabled. Consequential actions still wait for approval.
+    #   operate- assist, plus the operator may pre-authorise reversible actions for
+    #            a task so a run completes without stopping at each one. Spending
+    #            money, emailing a third party and legal steps ALWAYS wait.
+    # The default is `assist`: useful autonomy with no irreversible action taken
+    # without consent. `operate` is a deliberate opt-in.
+    autonomy: str = "assist"
+
     # The reactive loop lets the model revise the remaining plan after each real
-    # result (see app/reactive.py). Off by default: the deterministic plan path is
-    # cheaper and predictable, and this costs one model call per step. Bounded by
-    # max_react_steps so it can never run away.
-    reactive: bool = False
+    # result (see app/reactive.py). On by default: an operator adapts to what it
+    # actually found, and a plan written before any evidence existed is often
+    # wrong. It costs one model call per step, so set REACTIVE=0 to force the
+    # cheap deterministic path. Bounded by max_react_steps so it cannot run away.
+    reactive: bool = True
     max_react_steps: int = 8
+
+    # Continuation: after a task finishes, may the agent queue ONE follow-up task
+    # for the same project on its own? Off by default because each continuation
+    # costs model calls, and because an operator should opt in to unattended work.
+    # Bounded by continue_budget so a project cannot loop unattended.
+    auto_continue: bool = False
+    continue_budget: int = 3
     # Per-task ceiling for run_tests commands. Code that installs a dependency or
     # builds a project needs more than the default tool timeout.
     sandbox_command_timeout: int = 300
@@ -124,8 +143,11 @@ class Settings:
             max_concurrent_tasks=_int("MAX_CONCURRENT_TASKS", 2),
             tool_timeout=_int("TOOL_TIMEOUT", 60),
             require_approval_for_effects=_bool("REQUIRE_APPROVAL_FOR_EFFECTS", True),
-            reactive=_bool("REACTIVE", False),
+            autonomy=(os.getenv("AUTONOMY", "assist").strip().lower() or "assist"),
+            reactive=_bool("REACTIVE", True),
             max_react_steps=_int("MAX_REACT_STEPS", 8),
+            auto_continue=_bool("AUTO_CONTINUE", False),
+            continue_budget=_int("CONTINUE_BUDGET", 3),
             sandbox_command_timeout=_int("SANDBOX_COMMAND_TIMEOUT", 300),
             max_step_repairs=_int("MAX_STEP_REPAIRS", 2),
             watchdog_enabled=_bool("WATCHDOG_ENABLED", True),

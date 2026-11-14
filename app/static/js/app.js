@@ -508,10 +508,12 @@ async function renderWorkspace() {
   for (const t of tasks) {
     const steps = (await DB.allByIndex("steps", "task_id", t.id)).sort((a, b) => a.idx - b.idx);
     const done = steps.filter((s) => s.status === "done").length;
+    const selfStarted = t.origin === "continuation";
     html += `<div class="card" data-task-detail="${esc(t.id)}">
       <div class="row"><div class="grow"><strong>${esc((t.command || "").slice(0, 120))}</strong></div>
       ${badge(t.state, t.state === "completed" ? "ok" : t.state === "failed" ? "err" : "")}</div>
-      <div class="small muted">${done}/${steps.length} steps · ${fmtTime(t.created_at)}</div>
+      <div class="small muted">${done}/${steps.length} steps · ${fmtTime(t.created_at)}
+        ${selfStarted ? `<span class="chip">agent-started</span>` : ""}</div>
       <div class="plan">${steps.map(stepRow).join("")}</div>
       <div class="row gap wrap">
         <button class="btn tiny" data-reports="${esc(t.id)}">Reports &amp; files</button>
@@ -789,11 +791,27 @@ async function renderSettings() {
     </div>
 
     <div class="card">
+      <h3>How far it may go on its own (autonomy)</h3>
+      <p class="small muted">This is the main dial. It decides what the agent does without asking you.</p>
+      <div id="autonomy-choices"></div>
+      <p class="small" id="autonomy-explain"></p>
+      <label class="row"><input type="checkbox" id="pref-auto-continue"
+        ${s && s.preferences && s.preferences.auto_continue ? "checked" : ""}>
+        <span class="grow">Let it queue the next task itself when one finishes</span></label>
+      <p class="small muted">When on, after a task finishes cleanly the agent may queue one follow-up
+        task for the same project, so you do not have to hand it the next move. It never does this while
+        it is waiting on you, and never more than
+        ${s && s.preferences ? esc(String(s.preferences.continue_budget)) : "3"} follow-ups per project.</p>
+      <button class="btn primary" id="save-operator">Save</button>
+      <span id="operator-result" class="small muted"></span>
+    </div>
+
+    <div class="card">
       <h3>Reactive loop (adaptive execution)</h3>
       <p class="small muted">When on, the model reviews a brief of what the task has found after each
         step and may add a step, revise the remaining plan, or stop early. Every proposal is validated
         against the tool registry before anything runs; duplicates are ignored; failures fall back to the
-        original plan. It costs one model call per step, so it is off by default.</p>
+        original plan. It costs one model call per step. On by default.</p>
       <label class="row"><input type="checkbox" id="pref-reactive"
         ${s && s.preferences && s.preferences.reactive ? "checked" : ""}> <span>Enable the reactive loop</span></label>
       <button class="btn" id="save-reactive">Save</button>
@@ -896,9 +914,39 @@ async function renderSettings() {
     </div>`;
 
   bindSettings(s);
+  renderAutonomy(s);
   renderPayments();
   loadTools();
   loadConnectors();
+}
+
+const AUTONOMY_LEVELS = [
+  { id: "report", label: "Report only",
+    blurb: "Researches and writes reports. Never acts outside the app — no publishing, no messages, no spending." },
+  { id: "assist", label: "Assist (recommended)",
+    blurb: "Reports, plus reversible actions such as building and publishing a site — each one waits for your approval. Spending, email and legal steps always wait." },
+  { id: "operate", label: "Operate",
+    blurb: "Runs reversible actions (build, publish, deploy) without stopping. Spending money, emailing a third party and legal steps still always wait for you." },
+];
+
+function renderAutonomy(s) {
+  const root = $("#autonomy-choices");
+  if (!root) return;
+  const current = (s && s.preferences && s.preferences.autonomy) || "assist";
+  root.innerHTML = AUTONOMY_LEVELS.map((l) => `
+    <label class="row tool" style="cursor:pointer">
+      <input type="radio" name="autonomy" value="${l.id}" ${l.id === current ? "checked" : ""}>
+      <div class="grow">
+        <strong>${esc(l.label)}</strong>
+        <div class="small muted">${esc(l.blurb)}</div>
+      </div>
+    </label>`).join("");
+  const explain = $("#autonomy-explain");
+  if (explain) explain.textContent = (s && s.preferences && s.preferences.autonomy_summary) || "";
+  $$('input[name="autonomy"]').forEach((r) => r.onchange = () => {
+    const chosen = AUTONOMY_LEVELS.find((l) => l.id === r.value);
+    if (explain && chosen) explain.textContent = chosen.blurb;
+  });
 }
 
 async function loadTools() {
@@ -1064,6 +1112,20 @@ function bindSettings(s) {
       await API.updateSettings({ reactive: on });
       out.textContent = on ? "Reactive loop enabled." : "Reactive loop disabled.";
       toast("Settings saved", "ok");
+    } catch (e) { out.textContent = "Failed: " + e.message; }
+  };
+  const saveOperator = $("#save-operator");
+  if (saveOperator) saveOperator.onclick = async () => {
+    const picked = $$('input[name="autonomy"]').find((r) => r.checked);
+    const out = $("#operator-result");
+    out.textContent = "Saving…";
+    try {
+      await API.updateSettings({
+        autonomy: picked ? picked.value : undefined,
+        auto_continue: $("#pref-auto-continue").checked,
+      });
+      out.textContent = "Saved. This applies to the next task.";
+      toast("Operator settings saved", "ok");
     } catch (e) { out.textContent = "Failed: " + e.message; }
   };
   const watchdogRun = $("#watchdog-run");

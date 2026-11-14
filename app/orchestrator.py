@@ -223,18 +223,41 @@ class Orchestrator:
         kind = task.get("kind", "general")
         command = task["command"]
         use_model = bool(self.store.db.get_setting("use_model_planner", True))
+        # What this project already knows, so a follow-up command builds on it
+        # instead of planning blind and repeating work (see app/context.py).
+        context = self._project_context(task)
         # `web_build` must follow the template: the order build -> push -> deploy is
         # a correctness requirement (a service cannot deploy before its repository
         # exists), so it is not left to the model to reorder or drop.
         if kind in ("business_investigation", "web_build") or not use_model:
             return build_plan(command, kind, self.registry, permissions, self.settings.max_steps)
         plan, source = await model_plan(command, kind, self.registry, permissions,
-                                        self.gateway, self.settings.max_steps)
+                                        self.gateway, self.settings.max_steps,
+                                        project_context=context)
         if source != "model":
             plan2, src2 = build_plan(command, kind, self.registry, permissions,
                                      self.settings.max_steps)
             return plan2, src2
         return plan, source
+
+    def _project_context(self, task: dict[str, Any]) -> str:
+        """Compile this project's durable memory for the planner. Never raises."""
+        from .context import build_project_context
+
+        try:
+            workspace = self.settings.data_dir / "workspaces" / task["project_id"]
+            return build_project_context(self.store, task["project_id"],
+                                         current_task_id=task.get("id"),
+                                         workspace=workspace)
+        except Exception as exc:  # noqa: BLE001 - memory is an aid, not a dependency
+            try:
+                self.store.emit(task.get("project_id"), task.get("id"), None,
+                                "context.error",
+                                summary=f"Project memory unavailable: {exc}",
+                                level="warning")
+            except Exception:  # noqa: BLE001
+                pass
+            return ""
 
     def _skip_pending(self, task_id: str, reason: str) -> int:
         """Mark not-yet-run steps as skipped so a finished task stays finished.
@@ -330,18 +353,38 @@ class Orchestrator:
         """Drop proposed steps that duplicate a step already in the task.
 
         Without this, a model that keeps proposing the same useful-looking step
-        would grow the plan on every reaction. A step is a duplicate when the same
-        tool is called with the same arguments, regardless of its title.
+        would grow the plan on every reaction. Two steps are treated as the same
+        when either:
+
+          * the same tool is called with the same arguments, or
+          * the same tool is called and the normalised titles match.
+
+        The second rule exists because a model re-proposing planned work rarely
+        reproduces its arguments exactly - it paraphrases the title and tweaks the
+        query. Comparing only arguments let those through, and the plan grew with
+        near-copies of steps that had not even run yet.
         """
-        seen = set()
+        def _norm(text: Any) -> str:
+            return " ".join(str(text or "").lower().split()).strip(" .:;,-")
+
+        def _args(s: dict[str, Any]) -> str:
+            return json.dumps(s.get("args") or {}, sort_keys=True)
+
+        seen_args: set[tuple[str, str]] = set()
+        seen_titles: set[tuple[str, str]] = set()
         for s in self.store.list_steps(task_id):
-            seen.add((s["tool"], json.dumps(s.get("args") or {}, sort_keys=True)))
+            seen_args.add((s["tool"], _args(s)))
+            seen_titles.add((s["tool"], _norm(s.get("title"))))
+
         out: list[dict[str, Any]] = []
         for s in steps:
-            key = (s["tool"], json.dumps(s.get("args") or {}, sort_keys=True))
-            if key in seen:
+            tool = s["tool"]
+            args_key = (tool, _args(s))
+            title_key = (tool, _norm(s.get("title")))
+            if args_key in seen_args or title_key in seen_titles:
                 continue
-            seen.add(key)
+            seen_args.add(args_key)
+            seen_titles.add(title_key)
             out.append(s)
         return out
 
@@ -372,9 +415,21 @@ class Orchestrator:
         # approved this specific step, the tool runs for real. We mark the step
         # rather than failing it, so the approval is a state the phone can render
         # and the operator can act on, not a disguised error.
-        if tool.effects and self.settings.require_approval_for_effects \
+        #
+        # Whether a given effect needs asking is decided by the autonomy policy
+        # (app/autonomy.py): read-only work never asks, a reversible action may
+        # run on its own at the "operate" level, and a consequential action -
+        # spending money, emailing a third party, a legal commitment - always
+        # waits, at every level.
+        from .autonomy import explain, requires_approval
+
+        autonomy = getattr(self.settings, "autonomy", "assist")
+        if requires_approval(tool, autonomy,
+                             approval_enabled=self.settings.require_approval_for_effects) \
                 and step.get("approval_status") != "granted":
             preview = self._approval_preview(tool, step)
+            preview["policy"] = explain(tool, autonomy,
+                                        approval_enabled=self.settings.require_approval_for_effects)
             self.store.update_step(
                 step["id"], status="pending", approval_status="required",
                 approval_preview=json.dumps(preview),
@@ -389,12 +444,26 @@ class Orchestrator:
                             data=preview, approval="required", level="warning")
             return
 
+        # A reversible action that the autonomy policy allows is recorded as such,
+        # so the ledger distinguishes "ran without asking" from "you approved it".
+        auto_approved = (tool.effects and step.get("approval_status") != "granted"
+                         and not requires_approval(
+                             tool, autonomy,
+                             approval_enabled=self.settings.require_approval_for_effects))
+        if auto_approved:
+            self.store.emit(task["project_id"], task["id"], step["id"], "approval.auto",
+                            tool=tool.name,
+                            summary=f"Ran without asking (autonomy {autonomy}): {step['title']}",
+                            data={"policy": explain(tool, autonomy)}, approval="auto",
+                            verification="verified")
+
         self.store.update_step(step["id"], status="running",
                                started_at=time.time(), attempts=step["attempts"] + 1)
         self.store.emit(task["project_id"], task["id"], step["id"], "step.start",
                         tool=tool.name, summary=f"Running: {step['title']}",
-                        approval="granted" if step.get("approval_status") == "granted"
-                        else "not_required")
+                        approval="auto" if auto_approved else (
+                            "granted" if step.get("approval_status") == "granted"
+                            else "not_required"))
 
         ctx = ToolContext(project_id=task["project_id"], task_id=task["id"],
                           step_id=step["id"], data_dir=str(self.settings.data_dir),
@@ -728,6 +797,44 @@ class Orchestrator:
                         level="error" if (failed and not done) else "info",
                         verification="verified")
 
+        # The project's goal is not the task's steps. Once a task finishes cleanly,
+        # the agent may queue one bounded follow-up on its own, so the operator
+        # does not have to hand it the next move. It never does this when the task
+        # failed or is waiting on the operator, and never more than the budget
+        # allows. See app/continuation.py.
+        if not failed and not blocked_steps:
+            await self._maybe_continue(task)
+
+    async def _maybe_continue(self, task: dict[str, Any]) -> None:
+        """Queue one follow-up task for the project, if policy allows. Never raises."""
+        from .continuation import decide_next
+
+        try:
+            decision = await decide_next(self.store, task["project_id"], self.gateway,
+                                         self.settings)
+        except Exception as exc:  # noqa: BLE001 - continuation is an aid, not a dependency
+            self.store.emit(task["project_id"], task["id"], None, "continuation.error",
+                            summary=f"Continuation check failed: {exc}", level="warning")
+            return
+        if not decision.proceed:
+            if decision.source != "disabled":
+                self.store.emit(task["project_id"], task["id"], None, "continuation.skipped",
+                                summary=f"No follow-up queued ({decision.source}): "
+                                        f"{decision.reason or 'no clear next step'}",
+                                data={"source": decision.source, "reason": decision.reason},
+                                verification="skipped")
+            return
+        from .planner import classify_command
+
+        kind = classify_command(decision.command)
+        follow = self.store.create_task(task["project_id"], decision.command, kind=kind,
+                                        priority=task.get("priority", 5) or 5,
+                                        origin="continuation")
+        self.store.emit(task["project_id"], follow["id"], None, "continuation.queued",
+                        summary=f"Follow-up queued by the agent: {decision.command[:140]}",
+                        data={"reason": decision.reason, "origin": "continuation"},
+                        verification="verified")
+
     # ---------------- controls ----------------
     def pause_task(self, task_id: str, reason: str = "") -> None:
         self.store.set_task_state(task_id, "paused", error=reason or None)
@@ -826,7 +933,8 @@ class Orchestrator:
         return {"ok": True}
 
     def submit(self, project_id: str, command: str, kind: str = "general",
-               priority: int = 5, client_task_id: str | None = None) -> dict[str, Any]:
+               priority: int = 5, client_task_id: str | None = None,
+               origin: str = "operator") -> dict[str, Any]:
         task = self.store.create_task(project_id, command, kind=kind, priority=priority,
-                                      task_id=client_task_id)
+                                      task_id=client_task_id, origin=origin)
         return task

@@ -49,6 +49,15 @@ class Tool:
     timeout: int = 60
     environment: str = "backend"
     effects: bool = False  # external or irreversible side effects
+    # How consequential an effect is, when `effects` is True. This is what the
+    # autonomy setting reads: "operate" may run a `reversible` effect on its own
+    # (publishing a site, pushing a repo), but never a `consequential` one
+    # (spending money, emailing a third party, a legal commitment). Those always
+    # wait for the operator, at every autonomy level.
+    #   read          - no external effect (the default, for effects=False)
+    #   reversible    - outward, but undoable (publish, deploy, push)
+    #   consequential - spends money, binds the operator, or cannot be recalled
+    consequence: str = "read"
     error_behavior: str = "fail_step"
     default_enabled: bool = True
     implemented: bool = True
@@ -71,6 +80,7 @@ class Tool:
             "input_schema": self.input_schema, "output_format": self.output_format,
             "permission": self.permission, "timeout": self.timeout,
             "environment": self.environment, "effects": self.effects,
+            "consequence": self.consequence,
             "error_behavior": self.error_behavior,
             "implemented": self.implemented, "tested": self.tested,
             "requires_credentials": self.requires_credentials,

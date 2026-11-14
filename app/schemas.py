@@ -67,6 +67,8 @@ class SettingsUpdate(BaseModel):
     tool_permissions: dict[str, bool] | None = None
     privacy_minimize_payloads: bool | None = None
     reactive: bool | None = None
+    autonomy: Literal["report", "assist", "operate"] | None = None
+    auto_continue: bool | None = None
     retention_hours: int | None = Field(default=None, ge=1, le=24 * 365)
 
 

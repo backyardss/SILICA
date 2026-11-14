@@ -84,6 +84,7 @@ class ToolPushToGithub(Tool):
     timeout = 180
     environment = "backend"
     effects = True
+    consequence = "reversible"
     default_enabled = False
     tested = True
     requires_credentials = ["GITHUB_TOKEN"]
@@ -244,6 +245,7 @@ class ToolDeployRender(Tool):
     timeout = 600
     environment = "backend"
     effects = True
+    consequence = "reversible"
     default_enabled = False
     tested = True
     requires_credentials = ["RENDER_API_KEY"]
@@ -370,6 +372,7 @@ class ToolWordpressPublish(Tool):
     timeout = 120
     environment = "backend"
     effects = True
+    consequence = "reversible"
     default_enabled = False
     tested = True
     requires_credentials = ["WORDPRESS_URL", "WORDPRESS_USER", "WORDPRESS_APP_PASSWORD"]

@@ -48,6 +48,10 @@ Reply with ONLY a JSON object, one of:
 STEP is {{"title": str, "tool": str, "args": object, "optional": bool, "criteria": str}}.
 Rules:
 - Prefer "continue" when the remaining plan still fits what you have learned.
+- The brief lists "STILL PLANNED (not yet run)". Those steps WILL run. Never
+  propose a step that duplicates one of them, or one already in "DONE SO FAR" -
+  that wastes budget and adds nothing. Only "insert" work the plan is genuinely
+  missing, or "revise" when the remaining plan is wrong.
 - Use "insert" to chase a specific, newly-surfaced lead, or to add one step the
   plan is missing. Keep it to at most 3 steps.
 - Use "revise" only when the remaining plan is genuinely wrong; provide the full

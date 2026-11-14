@@ -60,6 +60,7 @@ class ToolPublishSite(Tool):
     timeout = 180
     environment = "backend"
     effects = True
+    consequence = "reversible"
     default_enabled = False
     tested = True
     requires_credentials = ["NETLIFY_AUTH_TOKEN"]
@@ -169,6 +170,7 @@ class ToolSendEmail(Tool):
     timeout = 120
     environment = "backend"
     effects = True
+    consequence = "consequential"
     default_enabled = False
     tested = True
     requires_credentials = ["SMTP_HOST", "SMTP_USER", "SMTP_PASSWORD"]
@@ -252,6 +254,7 @@ class ToolPurchaseOrder(Tool):
     timeout = 60
     environment = "backend"
     effects = True
+    consequence = "consequential"
     default_enabled = False
     tested = True
 
@@ -331,6 +334,7 @@ class ToolRegisterBusiness(Tool):
     timeout = 60
     environment = "backend"
     effects = True
+    consequence = "consequential"
     default_enabled = False
     tested = True
 

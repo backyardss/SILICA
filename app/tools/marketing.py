@@ -297,6 +297,7 @@ class ToolLaunchAdCampaign(Tool):
     timeout = 180
     environment = "backend"
     effects = True
+    consequence = "consequential"
     default_enabled = False
     tested = True
     requires_credentials = ["META_ACCESS_TOKEN", "META_AD_ACCOUNT_ID", "META_PAGE_ID"]

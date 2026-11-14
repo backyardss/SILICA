@@ -21,6 +21,7 @@ from fastapi.staticfiles import StaticFiles
 from . import __version__
 from .auth import (SESSION_COOKIE, check_operator_token, issue_session,
                    require_session, session_payload)
+from .autonomy import level_summary
 from .config import Settings, get_settings
 from .db import Database
 from .gateway import ModelError, ModelGateway
@@ -72,6 +73,12 @@ async def lifespan(app: FastAPI):
     stored_reactive = db.get_setting("reactive")
     if stored_reactive is not None:
         settings.reactive = bool(stored_reactive)
+    stored_autonomy = db.get_setting("autonomy")
+    if stored_autonomy:
+        settings.autonomy = str(stored_autonomy)
+    stored_auto_continue = db.get_setting("auto_continue")
+    if stored_auto_continue is not None:
+        settings.auto_continue = bool(stored_auto_continue)
     stored_retention = db.get_setting("retention_hours")
     if stored_retention is not None:
         settings.retention_hours = int(stored_retention)
@@ -489,6 +496,10 @@ async def get_settings_endpoint(request: Request, _: str = Depends(require_sessi
             "privacy_minimize_payloads": store.db.get_setting("privacy_minimize_payloads", True),
             "use_model_planner": store.db.get_setting("use_model_planner", True),
             "reactive": settings.reactive,
+            "autonomy": getattr(settings, "autonomy", "assist"),
+            "autonomy_summary": level_summary(getattr(settings, "autonomy", "assist")),
+            "auto_continue": getattr(settings, "auto_continue", False),
+            "continue_budget": getattr(settings, "continue_budget", 3),
             "retention_hours": settings.retention_hours,
         },
         "worker": {"global_paused": request.app.state.orchestrator.global_paused},
@@ -514,6 +525,17 @@ async def update_settings(body: SettingsUpdate, request: Request, _: str = Depen
     if body.reactive is not None:
         request.app.state.settings.reactive = body.reactive
         store.db.set_setting("reactive", body.reactive)
+    if body.autonomy is not None:
+        request.app.state.settings.autonomy = body.autonomy
+        store.db.set_setting("autonomy", body.autonomy)
+        store.emit(None, None, None, "settings.autonomy",
+                   summary=f"Autonomy set to '{body.autonomy}'")
+    if body.auto_continue is not None:
+        request.app.state.settings.auto_continue = body.auto_continue
+        store.db.set_setting("auto_continue", body.auto_continue)
+        store.emit(None, None, None, "settings.auto_continue",
+                   summary=f"Agent self-continuation "
+                           f"{'enabled' if body.auto_continue else 'disabled'}")
     store.emit(None, None, None, "settings.updated", summary="Settings updated by operator")
     return {"ok": True}
 

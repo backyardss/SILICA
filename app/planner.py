@@ -45,6 +45,10 @@ Rules:
   orders. The operator's UPI details are already stored; embed them in a generated
   site rather than asking for them again. Never invent a UPI ID, price, or payee.
 - The final step should write a report with `write_file`.
+- When project memory is provided below, it is what this project already knows.
+  Do NOT repeat research that is already there, do not recompute numbers already
+  computed, and do not re-create files that already exist. Plan only the NEW work
+  the latest command asks for, and cite the earlier findings it builds on.
 """
 
 
@@ -262,16 +266,28 @@ def _validate_plan(raw: dict[str, Any], registry: Registry,
 
 
 async def model_plan(command: str, kind: str, registry: Registry, permissions: dict[str, bool],
-                     gateway: ModelGateway, max_steps: int) -> tuple[list[dict[str, Any]], str]:
-    """Return (plan, source). Never raises."""
+                     gateway: ModelGateway, max_steps: int,
+                     project_context: str = "") -> tuple[list[dict[str, Any]], str]:
+    """Return (plan, source). Never raises.
+
+    `project_context` is the durable memory of the project this command belongs
+    to (see app/context.py). Handing it to the planner is what lets a follow-up
+    command ("now find suppliers for that") build on earlier work instead of
+    planning blind and repeating it.
+    """
     catalogue = _tool_catalogue(registry, permissions)
     if catalogue.strip() == "- (no tools enabled)":
         return general_fallback_plan(command), "fallback_no_tools"
     prompt = SYSTEM_PLANNER.format(tools=catalogue, max_steps=max_steps)
+    user = f"Task kind: {kind}\nGoal: {command}"
+    if project_context.strip():
+        user = (f"{project_context}\n\n---\n"
+                f"Task kind: {kind}\n"
+                f"NEW COMMAND (plan for this, building on the memory above): {command}")
     try:
         raw, comp = await gateway.complete_json([
             {"role": "system", "content": prompt},
-            {"role": "user", "content": f"Task kind: {kind}\nGoal: {command}"},
+            {"role": "user", "content": user},
         ], max_tokens=2500, temperature=0.2, retries=2)
     except ModelError:
         return general_fallback_plan(command), "fallback_no_model"

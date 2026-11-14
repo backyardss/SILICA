@@ -30,6 +30,12 @@ from app.tools.development import ToolWriteFile  # noqa: E402
 def _fresh():
     s = Settings.load()
     s.data_dir = __import__("pathlib").Path(tempfile.mkdtemp(prefix="op_test_"))
+    # Unit tests are hermetic: they must not depend on a reachable model provider.
+    # The reactive loop and the model planner are exercised through stubs in the
+    # tests that care about them; everywhere else the deterministic path is the
+    # right default, so a test never waits on the network.
+    s.reactive = False
+    s.offline_mode = True
     db = Database(s.db_path)
     return s, Store(db), Registry(), ModelGateway(s)
 
@@ -1882,6 +1888,10 @@ def test_reactive_model_failure_leaves_the_plan_alone():
 def test_new_free_providers_are_in_the_pool_when_keyed():
     """Cerebras, GitHub Models and Mistral join the pool once a key is set."""
     s, store, reg, gw = _fresh()
+    # This test is about which providers exist, not about calling them, and it must
+    # not be perturbed by a real token in the ambient environment.
+    s.offline_mode = False
+    s.github_models_token = ""
     names = {p.name for p in gw.providers()}
     assert "cerebras" not in names and "mistral" not in names and "github" not in names
     s.cerebras_api_key = "k"
@@ -1894,6 +1904,8 @@ def test_new_free_providers_are_in_the_pool_when_keyed():
 def test_cheap_tier_prefers_keyless_providers():
     """The cheap tier orders keyless providers first, without dropping others."""
     s, store, reg, gw = _fresh()
+    s.offline_mode = False   # this test inspects the pool, it does not call it
+    s.github_models_token = ""  # ignore any ambient token; only groq is keyed here
     s.groq_api_key = "k"
     strong = [p.name for p in gw.providers()]
     cheap = [p.name for p in gw._order_for_tier(gw.providers(), "cheap")]
@@ -1936,3 +1948,285 @@ def test_reactive_dedupes_a_repeated_insert():
     # The identical proposal is added at most once, no matter how often it fires.
     same = [x for x in store.list_steps(t["id"]) if x["title"] == "same idea"]
     assert len(same) == 1, [x["title"] for x in store.list_steps(t["id"])]
+
+
+def orch_task(store, project_id, command):
+    """Create a task directly, for tests that exercise context/continuation."""
+    return store.create_task(project_id, command)
+
+
+# --------------------------------------------------------------------------
+# Operator autonomy: the policy that decides what runs without asking, the
+# project memory that carries context between commands, and the continuation
+# loop that keeps a project moving. These are the behaviours that separate a
+# one-shot report generator from an operator.
+# --------------------------------------------------------------------------
+
+def test_autonomy_read_actions_never_ask():
+    """A read-only tool runs at every level: it cannot affect anything outside."""
+    from app.autonomy import requires_approval
+
+    class ReadTool:
+        name = "search_web"
+        effects = False
+        consequence = "read"
+
+    for level in ("report", "assist", "operate"):
+        assert requires_approval(ReadTool(), level) is False
+
+
+def test_autonomy_reversible_action_asks_below_operate():
+    """A reversible effect (publish, push, deploy) waits except at 'operate'."""
+    from app.autonomy import requires_approval
+
+    class PublishTool:
+        name = "publish_site"
+        effects = True
+        consequence = "reversible"
+
+    assert requires_approval(PublishTool(), "report") is True
+    assert requires_approval(PublishTool(), "assist") is True
+    assert requires_approval(PublishTool(), "operate") is False
+
+
+def test_autonomy_consequential_action_always_asks():
+    """Spending money or emailing a third party waits at every level, including operate."""
+    from app.autonomy import requires_approval
+
+    class SpendTool:
+        name = "purchase_order"
+        effects = True
+        consequence = "consequential"
+
+    for level in ("report", "assist", "operate"):
+        assert requires_approval(SpendTool(), level) is True
+
+
+def test_effectful_tool_without_declared_consequence_is_not_read():
+    """An effect must never be treated as read-only just because it is unlabelled."""
+    from app.autonomy import requires_approval
+
+    class Unlabelled:
+        name = "mystery"
+        effects = True
+        consequence = "read"   # the class default; the tool never chose it
+
+    # Treated as reversible, so it still waits below 'operate'.
+    assert requires_approval(Unlabelled(), "assist") is True
+    assert requires_approval(Unlabelled(), "operate") is False
+
+
+def test_approval_disabled_still_holds_consequential_actions():
+    """Turning approval off is a preference; it cannot disarm the money/legal guard."""
+    from app.autonomy import requires_approval
+
+    class SpendTool:
+        name = "register_business"
+        effects = True
+        consequence = "consequential"
+
+    class PublishTool:
+        name = "publish_site"
+        effects = True
+        consequence = "reversible"
+
+    assert requires_approval(SpendTool(), "assist", approval_enabled=False) is True
+    assert requires_approval(PublishTool(), "assist", approval_enabled=False) is False
+
+
+def test_operate_level_runs_a_reversible_step_and_records_it():
+    """At 'operate' a reversible effect runs without a prompt, and the ledger says so."""
+    from app.orchestrator import Orchestrator
+
+    s, store, reg, gw = _fresh()
+    s.autonomy = "operate"
+
+    class PublishTool(reg.get("write_file").__class__):
+        name = "publish_site"
+        description = "pretend reversible publish"
+        effects = True
+        consequence = "reversible"
+        input_schema = {"type": "object", "properties": {}, "required": []}
+
+        async def run(self, args, ctx):
+            from app.tools.base import ToolResult
+            return ToolResult(ok=True, output="published")
+
+    reg._tools["publish_site"] = PublishTool()
+    orch = Orchestrator(s, store, reg, gw)
+    p = store.create_project("P", "")
+    t = orch.submit(p["id"], "publish it")
+    store.create_steps(t["id"], [{"title": "publish", "tool": "publish_site", "args": {},
+                                  "depends_on": []}])
+    store.set_task_state(t["id"], "running")
+    asyncio.run(orch.run_task(t["id"]))
+
+    step = store.list_steps(t["id"])[0]
+    assert step["status"] == "done", step
+    events = store.list_events(task_id=t["id"])
+    assert any(e["kind"] == "approval.auto" for e in events), \
+        [e["kind"] for e in events]
+
+
+def test_report_level_holds_a_reversible_step_even_at_operate_tool_perms():
+    """At 'report' the agent does not act outward, whatever the tool permissions say."""
+    from app.orchestrator import Orchestrator
+
+    s, store, reg, gw = _fresh()
+    s.autonomy = "report"
+
+    class PublishTool(reg.get("write_file").__class__):
+        name = "publish_site"
+        description = "pretend reversible publish"
+        effects = True
+        consequence = "reversible"
+        input_schema = {"type": "object", "properties": {}, "required": []}
+
+        async def run(self, args, ctx):
+            from app.tools.base import ToolResult
+            return ToolResult(ok=True, output="SHOULD NOT RUN")
+
+    reg._tools["publish_site"] = PublishTool()
+    orch = Orchestrator(s, store, reg, gw)
+    p = store.create_project("P", "")
+    t = orch.submit(p["id"], "publish it")
+    store.create_steps(t["id"], [{"title": "publish", "tool": "publish_site", "args": {},
+                                  "depends_on": []}])
+    store.set_task_state(t["id"], "running")
+    asyncio.run(orch.run_task(t["id"]))
+
+    task = store.get_task(t["id"])
+    assert task["state"] == "waiting_approval"
+    assert store.list_steps(t["id"])[0]["status"] == "pending"
+
+
+def test_project_context_carries_prior_work():
+    """A follow-up command must see the objective, prior commands and numbers."""
+    from app.context import build_project_context
+
+    s, store, reg, gw = _fresh()
+    p = store.create_project("Clothing business", "Investigate whether clothing is worthwhile")
+    t1 = orch_task(store, p["id"], "Investigate whether starting a clothing business is worthwhile")
+    store.create_steps(t1["id"], [{"title": "calc", "tool": "calc",
+                                   "args": {"expressions": {"x": "1"}}, "depends_on": []}])
+    store.emit(p["id"], t1["id"], None, "step.result", tool="business_model",
+               data={"output": {"gross_margin_pct": 60.0, "break_even_units_monthly": 28.6}})
+    store.add_finding(p["id"], t1["id"], title="Clothing industry", url="https://en.wikipedia.org/wiki/Clothing_industry")
+
+    ctx = build_project_context(store, p["id"], workspace=None)
+    assert "Investigate whether starting a clothing business is worthwhile" in ctx
+    assert "gross_margin_pct" in ctx
+    assert "en.wikipedia.org" in ctx
+    assert "do not re-research" in ctx.lower()
+
+
+def test_project_context_excludes_the_current_task():
+    """The command being planned is not repeated back as history."""
+    from app.context import build_project_context
+
+    s, store, reg, gw = _fresh()
+    p = store.create_project("P", "goal")
+    t1 = orch_task(store, p["id"], "first command")
+    ctx = build_project_context(store, p["id"], current_task_id=t1["id"], workspace=None)
+    assert "first command" not in ctx
+
+
+def test_project_context_empty_for_new_project():
+    """A brand-new project yields no memory, so the first command is not padded."""
+    from app.context import build_project_context
+
+    s, store, reg, gw = _fresh()
+    p = store.create_project("P", "")
+    assert build_project_context(store, p["id"], workspace=None) == ""
+
+
+def test_continuation_is_off_by_default():
+    """No self-directed work unless the operator opts in."""
+    from app.continuation import decide_next
+
+    s, store, reg, gw = _fresh()
+    p = store.create_project("P", "goal")
+    orch_task(store, p["id"], "first")
+    d = asyncio.run(decide_next(store, p["id"], gw, s))
+    assert d.proceed is False and d.source == "disabled"
+
+
+def test_continuation_blocked_when_operator_has_open_actions():
+    """While the operator owes an answer, the agent does not start new work."""
+    from app.continuation import decide_next
+
+    s, store, reg, gw = _fresh()
+    s.auto_continue = True
+    s.autonomy = "operate"
+    p = store.create_project("P", "goal")
+    t = orch_task(store, p["id"], "first")
+    store.add_human_action(p["id"], t["id"], title="Confirm supplier pricing",
+                           why="need your call", next_step="check the quote")
+
+    d = asyncio.run(decide_next(store, p["id"], gw, s))
+    assert d.proceed is False and d.source == "blocked"
+
+
+def test_continuation_respects_budget():
+    """A project cannot chain follow-ups forever without the operator."""
+    from app.continuation import decide_next
+
+    s, store, reg, gw = _fresh()
+    s.auto_continue = True
+    s.autonomy = "operate"
+    s.continue_budget = 2
+    p = store.create_project("P", "goal")
+    for i in range(2):
+        store.create_task(p["id"], f"follow {i}", origin="continuation")
+    d = asyncio.run(decide_next(store, p["id"], gw, s))
+    assert d.proceed is False and d.source == "budget"
+
+
+def test_continuation_refuses_a_repeated_command():
+    """A model that proposes work already done is refused, not queued again."""
+    from app.continuation import decide_next
+
+    s, store, reg, gw = _fresh()
+    s.auto_continue = True
+    s.autonomy = "operate"
+    p = store.create_project("P", "goal")
+    orch_task(store, p["id"], "find suppliers")
+
+    class RepeatGW:
+        async def complete_json(self, messages, **kw):
+            class C:
+                text = ""
+            return {"continue": True, "command": "find suppliers",
+                    "reason": "do it again"}, C()
+
+    d = asyncio.run(decide_next(store, p["id"], RepeatGW(), s))
+    assert d.proceed is False
+
+
+def test_reactive_dedupe_catches_paraphrased_duplicate():
+    """A re-proposed planned step is dropped even when its arguments differ.
+
+    The model rarely reproduces the planned arguments exactly; it paraphrases the
+    title and tweaks the query. Comparing arguments alone let those through and the
+    plan grew with near-copies of steps that had not even run.
+    """
+    from app.orchestrator import Orchestrator
+
+    s, store, reg, gw = _fresh()
+    orch = Orchestrator(s, store, reg, gw)
+    p = store.create_project("P", "")
+    t = store.create_task(p["id"], "cmd")
+    store.create_steps(t["id"], [
+        {"title": "Search the web for demand evidence", "tool": "search_web",
+         "args": {"query": "leather wallets demand"}, "depends_on": []},
+    ])
+    proposed = [
+        {"title": "Search the web for demand evidence",  # same title, new args
+         "tool": "search_web", "args": {"query": "handmade wallet demand India"}},
+        {"title": "Check demand and customer segments",   # same args, new title
+         "tool": "search_web", "args": {"query": "leather wallets demand"}},
+        {"title": "Search supplier options",              # genuinely new
+         "tool": "search_web", "args": {"query": "leather supplier moq"}},
+    ]
+    fresh = orch._dedupe_new_steps(t["id"], proposed)
+    assert [x["title"] for x in fresh] == ["Search supplier options"], fresh
