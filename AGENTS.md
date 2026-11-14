@@ -129,6 +129,14 @@ otherwise block-buffered when redirected to a file.
   still running.
 - The acceptance H4/H5 checks look for secret *values*, not the words "token"/"api_key",
   because `completion_tokens` and a form field name are not leaks.
+- **The in-container `GITHUB_TOKEN` cannot push to `anhsul-web/Cons`.** It is a GitHub App
+  installation token (no OAuth scopes; `x-oauth-scopes` is empty). It authenticates as the
+  user `anhsul-web` and can push to five other repos, but `Cons` returns **404 on read** and
+  **403 "Write access to repository not granted" on push** — the app is simply not installed
+  on that repo. `POST /user/repos` also fails with "Resource not accessible by integration".
+  So a push to `Cons` must be run outside the container with a token that has `repo` scope;
+  `scripts/push_to_repo.sh` is written for exactly that. Do not report the branch as pushed
+  when the push returned 403.
 - A model-planned task once looped forever emitting `task.state → running`. The cause was
   a step that depended on its own id, so `next_eligible_step` always returned `None` while
   the loop re-set the state. Both the planner and the store now prevent it, and the worker
