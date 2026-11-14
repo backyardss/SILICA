@@ -85,6 +85,19 @@ def build_evidence(events: list[dict[str, Any]], findings: list[dict[str, Any]],
                 if text and used < MAX_EVIDENCE_CHARS:
                     blocks.append(f"[CALC {tool}]\n{text}")
                     used += len(text)
+            elif tool == "build_artifact" and isinstance(output, dict):
+                # The artifact's own stdout is the primary evidence: it is what the
+                # program actually computed when it ran, not a claim about it.
+                text = _render_artifact(output)
+                if text and used < MAX_EVIDENCE_CHARS:
+                    blocks.append(f"[ARTIFACT]\n{text}")
+                    used += len(text)
+            elif tool == "run_tests" and isinstance(output, dict):
+                # A rerun that exited 0 is the reproducibility check.
+                out = (output.get("stdout") or "").strip()
+                if out and used < MAX_EVIDENCE_CHARS:
+                    blocks.append(f"[RERUN exit {output.get('exit_code')}]\n{out[:800]}")
+                    used += len(out[:800]) + 40
 
     # Findings recorded explicitly (with their own source info)
     for f in findings[:40]:
@@ -96,6 +109,28 @@ def build_evidence(events: list[dict[str, Any]], findings: list[dict[str, Any]],
             used += len(excerpt) + 100
 
     return "\n\n".join(blocks), sources
+
+
+def _render_artifact(output: dict[str, Any]) -> str:
+    """Render a built artifact's real run as citable evidence.
+
+    The program's own stdout is the point: it is what ran, not a description of
+    what might run. The generator is named so a reader can tell a model-written
+    program from a built-in one.
+    """
+    lines = []
+    if output.get("program"):
+        lines.append(f"program: {output['program']} (generator: {output.get('generator', '?')})")
+    if output.get("notes"):
+        lines.append(f"note: {output['notes']}")
+    stdout = (output.get("stdout") or "").strip()
+    if stdout:
+        lines.append("actual output when run:")
+        lines.extend("  " + ln for ln in stdout.splitlines()[:40])
+    produced = output.get("produced_files") or []
+    if produced:
+        lines.append(f"files produced: {', '.join(produced)}")
+    return "\n".join(lines)
 
 
 def _render_calc(tool: str, output: dict[str, Any]) -> str:

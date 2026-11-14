@@ -312,6 +312,9 @@ def build_plan(command: str, kind: str, registry: Registry, permissions: dict[st
         subject = _subject(command)
         raw = web_build_plan(command, subject)
         source = "template"
+    elif kind == "artifact_build":
+        raw = artifact_build_plan(command)
+        source = "template"
     else:
         raw = general_fallback_plan(command)
         source = "fallback_no_model"
@@ -419,6 +422,55 @@ def web_build_plan(command: str, subject: str) -> list[dict[str, Any]]:
     ]
 
 
+def artifact_build_plan(command: str) -> list[dict[str, Any]]:
+    """Build a working artifact and prove it works.
+
+    The order matters: build the artifact, then check the result independently of
+    the build step. The build step is not optional - an artifact that was not
+    built is not an artifact. Writing a report last keeps the record with the
+    work, and is written from the artifact's real output.
+    """
+    goal = _artifact_goal(command)
+    return [
+        {"title": f"Build a working artifact: {goal}",
+         "tool": "build_artifact",
+         "args": {"goal": goal},
+         "depends_on": [], "criteria":
+         "A self-contained program is written and run, and it exits 0 printing a "
+         "real result. A program that does not run is not a finished artifact."},
+        {"title": "Check the artifact independently",
+         "tool": "run_tests",
+         "args": {"command":
+                  "python3 artifacts/*.py > /dev/null && echo artifact-reruns-clean"},
+         "depends_on": [0],
+         "criteria": ("The artifact runs again from a clean start and exits 0, so its "
+                      "result is reproducible and not a one-off.")},
+        {"title": "Write the artifact report",
+         "tool": "write_file",
+         "args": {"path": "report.md", "content": "{{REPORT}}"},
+         "depends_on": [0], "criteria": "A report naming the artifact and its real output."},
+    ]
+
+
+def _artifact_goal(command: str) -> str:
+    """The thing to build, taken from the command.
+
+    "synthesise a working model of a Mobius strip" -> "a working model of a
+    Mobius strip", so the goal handed to the builder is what was asked for, not
+    the whole instruction.
+    """
+    text = command.strip().rstrip(".!?")
+    m = re.search(
+        r"\b(?:synthesi[sz]e|build|create|make|construct|generate|model|simulate|"
+        r"develop|write|implement|produce|design)\s+(.+)$",
+        text, re.I)
+    if m:
+        goal = m.group(1).strip()
+        if goal:
+            return goal[:200]
+    return text[:200] or "a working model of the requested thing"
+
+
 def classify_command(command: str) -> str:
     """Pick the plan template from the wording, so the operator does not have to.
 
@@ -432,6 +484,16 @@ def classify_command(command: str) -> str:
                  "shop", "ecommerce", "e-commerce", "landing page", "online store")
     if any(w in text for w in build_words) and any(w in text for w in web_words):
         return "web_build"
+    # An artifact to build and run, as opposed to a business to assess. The verbs
+    # are the ones that ask for a made thing ("synthesise a working model of a
+    # Mobius strip"); a website is excluded above so it keeps its own plan.
+    artifact_words = ("model", "simulation", "simulate", "synthesise", "synthesize",
+                      "prototype", "diagram", "visualisation", "visualization",
+                      "working model", "program", "script", "calculator", "solver")
+    artifact_verbs = ("build", "create", "make", "construct", "generate", "synthesise",
+                      "synthesize", "simulate", "model", "develop", "produce", "design")
+    if any(w in text for w in artifact_words) and any(v in text for v in artifact_verbs):
+        return "artifact_build"
     if re.search(r"whether\s+.*\b(is|would be)\s+worth", text) or (
             "investigate" in text and "business" in text):
         return "business_investigation"

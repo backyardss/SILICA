@@ -2271,3 +2271,172 @@ def test_search_retries_drop_the_latching_leading_word():
     # Never just repeat the query, and never emit a duplicate.
     assert "subscription newsletter Indian personal finance competitors" not in variants
     assert len(variants) == len(set(variants))
+
+
+def _artifact_ctx(tmp, project_id="p_art"):
+    from app.tools.base import ToolContext
+
+    class _S:
+        sandbox_command_timeout = 120
+
+    return ToolContext(project_id=project_id, task_id="t", step_id="s",
+                       data_dir=str(tmp), settings=_S(), workspace="")
+
+
+def test_build_artifact_runs_the_program_and_returns_real_output(tmp_path):
+    """The tool must run the artifact and return what it printed.
+
+    A model that *describes* a working model is not evidence. The point of this
+    tool is that a real program runs and its actual stdout comes back, with the
+    step marked verified only because the program exited 0.
+    """
+    import asyncio
+
+    from app.tools.artifacts import ToolBuildArtifact
+
+    ctx = _artifact_ctx(tmp_path)
+    res = asyncio.run(ToolBuildArtifact().run(
+        {"goal": "a working model of a mobius strip", "kind": "mobius_strip"}, ctx))
+    assert res.ok, res.error
+    assert res.verified is True
+    assert res.output["exit_code"] == 0
+    # Real output, not a placeholder.
+    assert "Mobius strip" in res.output["stdout"]
+    assert "seam mismatch" in res.output["stdout"]
+    # It produced a file, and the file really exists on disk.
+    produced = res.output["produced_files"]
+    assert "mobius.svg" in produced
+    svg = (tmp_path / "workspaces" / ctx.project_id / "artifacts" / "output" / "mobius.svg")
+    assert svg.exists() and svg.stat().st_size > 1000
+    assert svg.read_text(encoding="utf-8").startswith("<svg")
+
+
+def test_build_artifact_refuses_unsafe_generated_code(tmp_path):
+    """Generated code that reaches outside the sandbox must not be run.
+
+    The program would read the environment, which the scan rejects. It must fail
+    with the operation named, and nothing must be executed.
+    """
+    import asyncio
+
+    from app.tools.artifacts import ToolBuildArtifact, scan_program
+
+    assert scan_program("import urllib.request") == ["import urllib"]
+    assert scan_program("import subprocess") == ["import subprocess"]
+    assert scan_program("import math\nprint(math.pi)") == []
+
+    ctx = _artifact_ctx(tmp_path, project_id="p_bad")
+    res = asyncio.run(ToolBuildArtifact().run(
+        {"goal": "x", "program": "import os\nprint(os.environ['HOME'])"}, ctx))
+    assert res.ok is False
+    assert "os.environ" in (res.error or "")
+    assert res.verified is False
+
+
+def test_build_artifact_reports_a_failing_program_honestly(tmp_path):
+    """A program that crashes is a failure, not a finished artifact.
+
+    `verified` must stay False so the step cannot pass as done, and the error
+    must carry the program's own stderr.
+    """
+    import asyncio
+
+    from app.tools.artifacts import ToolBuildArtifact
+
+    ctx = _artifact_ctx(tmp_path, project_id="p_fail")
+    res = asyncio.run(ToolBuildArtifact().run(
+        {"goal": "x", "program": "raise SystemExit('boom')"}, ctx))
+    assert res.ok is False
+    assert res.verified is False
+    assert res.output["exit_code"] != 0
+    assert "boom" in (res.error or "") + res.output.get("stderr", "")
+
+
+def test_artifact_build_plan_builds_then_checks_then_reports():
+    """The template must build first, then verify the result independently."""
+    from app.planner import build_plan, classify_command
+    from app.tools import Registry
+
+    assert classify_command("synthesise a working model of a mobius strip") == "artifact_build"
+    # A website keeps its own plan; a plain research command stays general.
+    assert classify_command("build a website for my bakery") == "web_build"
+    assert classify_command("research the fintech industry") == "general"
+
+    plan, source = build_plan("synthesise a working model of a mobius strip",
+                              "artifact_build", Registry(), {}, 10)
+    assert source == "template"
+    tools = [s["tool"] for s in plan]
+    assert tools[0] == "build_artifact"
+    assert "run_tests" in tools  # independent check
+    assert plan[0]["optional"] is False  # the build is the point
+    assert plan[1]["depends_on"] == [0]
+    # The goal handed to the builder is what was asked for.
+    assert "mobius strip" in plan[0]["args"]["goal"].lower()
+
+
+def test_build_artifact_survives_a_missing_dependency_and_a_relative_data_dir(tmp_path, monkeypatch):
+    """Two live failures, pinned.
+
+    1. The model planner supplied a program importing numpy/matplotlib, which this
+       runtime does not have. Running it only produced an ImportError. The tool
+       must detect the missing package and use the built-in program for the goal.
+    2. With a relative DATA_DIR, the program path was joined onto the run
+       directory, giving 'artifacts/output/<abs path>/prog.py'. Paths must be
+       absolute so the program is found wherever the worker runs from.
+    """
+    import asyncio
+    import os
+
+    from app.tools.artifacts import ToolBuildArtifact, _missing_imports
+
+    assert _missing_imports("import numpy as np\nimport matplotlib.pyplot as plt") == [
+        "numpy", "matplotlib"]
+    assert _missing_imports("import math, json\nprint(1)") == []
+
+    # Relative data_dir, as the running server has (DATA_DIR=./data).
+    monkeypatch.chdir(tmp_path)
+    ctx = _artifact_ctx("./rel_data", project_id="p_rel")
+
+    res = asyncio.run(ToolBuildArtifact().run({
+        "goal": "Generate a 3D model of a Mobius strip",
+        "kind": "python",  # a generic kind must still reach the built-in program
+        "filename": "mobius_strip.py",
+        "program": "import numpy as np\nimport matplotlib.pyplot as plt\nprint(1)",
+    }, ctx))
+
+    assert res.ok, res.error
+    assert res.verified is True
+    assert res.output["generator"] == "deterministic"
+    assert "numpy" in res.output["notes"]
+    # The program really ran: its own output is present.
+    assert "Mobius strip" in res.output["stdout"]
+    # No doubled path: the file exists where the tool says it does.
+    written = (tmp_path / "rel_data" / "workspaces" / "p_rel"
+               / "artifacts" / "mobius_strip.py")
+    assert written.exists()
+
+
+def test_report_evidence_includes_the_artifacts_real_output():
+    """A report must cite what the artifact actually computed.
+
+    The first live Mobius run wrote a report that described the mathematics
+    generically and never mentioned the program's own output - the seam mismatch,
+    the mesh size, the file it wrote. The artifact's stdout is the evidence; if
+    the report cannot see it, the report is guesswork.
+    """
+    from app.report import build_evidence
+
+    events = [{
+        "kind": "step.result", "tool": "build_artifact",
+        "data": {"output": {
+            "program": "artifacts/mobius_strip.py", "generator": "deterministic",
+            "stdout": "Mobius strip model\n  mesh: 60 x 16 = 960 quad cells\n"
+                      "  seam mismatch: 1.72e-15\n  wrote mobius.svg",
+            "produced_files": ["mobius.svg"],
+        }},
+    }]
+    evidence, _ = build_evidence(events, [])
+    assert "[ARTIFACT]" in evidence
+    assert "seam mismatch: 1.72e-15" in evidence
+    assert "mobius.svg" in evidence
+    assert "generator: deterministic" in evidence

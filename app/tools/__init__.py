@@ -18,6 +18,7 @@ from .research import (ToolFetchPage, ToolSearchWeb, ToolWikipedia,
 from .analysis import (ToolCalc, ToolTable, ToolCompare, ToolSupplierCost)
 from .development import ToolWriteFile, ToolReadFile, ToolRunTests, ToolBuildSite
 from .webapp import ToolBuildWebApp, ToolVerifyArtifact
+from .artifacts import ToolBuildArtifact
 from .business import (ToolBusinessModel, ToolDraftCommunication, ToolInventoryTrack,
                         ToolRequestHumanAction)
 from .outbound import (ToolPublishSite, ToolSendEmail, ToolPurchaseOrder,
@@ -34,7 +35,7 @@ _ALL: list[Tool] = [
     ToolCalc(), ToolTable(), ToolCompare(), ToolSupplierCost(),
     # development
     ToolWriteFile(), ToolReadFile(), ToolRunTests(), ToolBuildSite(),
-    ToolBuildWebApp(), ToolVerifyArtifact(),
+    ToolBuildWebApp(), ToolVerifyArtifact(), ToolBuildArtifact(),
     # business operations
     ToolBusinessModel(), ToolDraftCommunication(), ToolInventoryTrack(),
     ToolRequestHumanAction(),
