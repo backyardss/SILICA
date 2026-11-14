@@ -199,6 +199,30 @@ otherwise block-buffered when redirected to a file.
   correctly reports "no usable evidence" rather than recording an unrelated page. A better
   keyless provider is the real fix.
 
+## Building artifacts
+
+`build_artifact` (in `app/tools/artifacts.py`) makes the operator produce a made thing, not a
+description of one: a goal in, a self-contained program out, the program runs, and its real
+stdout and files come back as evidence. The step is `verified` only because the program exited
+0. A program that does not run is a failure, not a finished artifact.
+
+- Generated code is untrusted. `scan_program` refuses code that touches the network,
+  subprocesses, the environment, or paths outside the workspace. Confinement is the restricted
+  environment plus the timeout, not the scan alone.
+- The runtime has no numpy or matplotlib. A model-written program that imports one of them is
+  detected (`_missing_imports`) and replaced by the built-in program for that goal, rather than
+  run and failed on the ImportError.
+- Built-in programs exist for Mobius strip, pendulum and prime sieve so a goal still produces a
+  working artifact when no model is reachable. Each emits SVG, which needs no library.
+- `planner.artifact_build_plan` builds, then re-runs the artifact as an independent check, then
+  reports. Routing is conservative (`classify_command`); a website keeps its own `web_build` plan.
+- The artifact's own output is citable evidence in `report.build_evidence` (`_render_artifact`),
+  so a report quotes what the program computed instead of describing the topic generically.
+
+Two bugs found only by running it live, both now pinned by tests: a model planner handed
+`build_artifact` a numpy program (fixed by the missing-import fallback), and a relative
+`DATA_DIR=./data` doubled the path so the program was not found (fixed by resolving paths).
+
 ## Operator autonomy
 
 Three knobs, all in `Settings` and on the Settings screen, all applied per task:
