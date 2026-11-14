@@ -19,7 +19,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -170,6 +170,17 @@ CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,
     updated_at REAL NOT NULL
+);
+
+-- Credentials the operator sets from the phone. Stored encrypted (see
+-- app/credentials.py); project_id '' means the account-wide scope. A project
+-- row wins over a global row, which wins over the process environment.
+CREATE TABLE IF NOT EXISTS credentials (
+    project_id TEXT NOT NULL DEFAULT '',
+    key TEXT NOT NULL,
+    value_enc TEXT NOT NULL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (project_id, key)
 );
 """
 

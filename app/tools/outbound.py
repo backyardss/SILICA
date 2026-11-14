@@ -102,7 +102,7 @@ class ToolPublishSite(Tool):
                 files=[{"path": str(bundle), "bytes": bundle.stat().st_size}],
                 verified=True)
 
-        token = os.getenv("NETLIFY_AUTH_TOKEN", "").strip()
+        token = ctx.credential("NETLIFY_AUTH_TOKEN")
         if not token:
             return ToolResult(
                 ok=False,
@@ -180,9 +180,9 @@ class ToolSendEmail(Tool):
         if "@" not in to or len(to) > 320:
             return ToolResult(ok=False, error="recipient does not look like an email address",
                               summary="send_email: invalid recipient")
-        host = os.getenv("SMTP_HOST", "").strip()
-        user = os.getenv("SMTP_USER", "").strip()
-        password = os.getenv("SMTP_PASSWORD", "").strip()
+        host = ctx.credential("SMTP_HOST")
+        user = ctx.credential("SMTP_USER")
+        password = ctx.credential("SMTP_PASSWORD")
         if not (host and user and password):
             draft = _workspace(ctx) / "outbox" / f"email-{int(time.time())}.txt"
             draft.parent.mkdir(parents=True, exist_ok=True)
@@ -198,8 +198,8 @@ class ToolSendEmail(Tool):
                 summary="send_email: saved draft, SMTP not configured",
                 files=[{"path": str(draft)}])
 
-        port = int(os.getenv("SMTP_PORT", "587"))
-        sender = os.getenv("SMTP_FROM", user).strip()
+        port = int(ctx.credential("SMTP_PORT") or "587")
+        sender = ctx.credential("SMTP_FROM") or user
         msg = EmailMessage()
         msg["From"] = sender
         msg["To"] = to

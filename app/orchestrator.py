@@ -33,11 +33,12 @@ from .tools.base import Tool, ToolContext
 
 class Orchestrator:
     def __init__(self, settings: Settings, store: Store, registry: Registry,
-                 gateway: ModelGateway):
+                 gateway: ModelGateway, credentials: Any = None):
         self.settings = settings
         self.store = store
         self.registry = registry
         self.gateway = gateway
+        self.credentials = credentials
         self.owner = f"{socket.gethostname()}-{new_id('w')}"
         self._running = False
         self._paused_global = False
@@ -439,7 +440,7 @@ class Orchestrator:
         if requires_approval(tool, autonomy,
                              approval_enabled=self.settings.require_approval_for_effects) \
                 and step.get("approval_status") != "granted":
-            preview = self._approval_preview(tool, step)
+            preview = self._approval_preview(tool, step, task["project_id"])
             preview["policy"] = explain(tool, autonomy,
                                         approval_enabled=self.settings.require_approval_for_effects)
             self.store.update_step(
@@ -479,7 +480,8 @@ class Orchestrator:
 
         ctx = ToolContext(project_id=task["project_id"], task_id=task["id"],
                           step_id=step["id"], data_dir=str(self.settings.data_dir),
-                          settings=self.settings, gateway=self.gateway, store=self.store)
+                          settings=self.settings, gateway=self.gateway, store=self.store,
+                          credentials=self.credentials)
 
         args = dict(step["args"])
         # A template step may carry a slug placeholder. Fill it from the project's
@@ -885,7 +887,8 @@ class Orchestrator:
         self.store.set_task_state(task_id, "running", error=None)
         return {"ok": True}
 
-    def _approval_preview(self, tool: Tool, step: dict[str, Any]) -> dict[str, Any]:
+    def _approval_preview(self, tool: Tool, step: dict[str, Any],
+                          project_id: str = "") -> dict[str, Any]:
         """Plain description of what the step will do, for the phone to render.
 
         The operator is consenting to something specific, so the preview names the
@@ -893,7 +896,12 @@ class Orchestrator:
         the tool still needs are listed so approval is not wasted on a step that
         cannot complete.
         """
-        missing = [c for c in (tool.requires_credentials or []) if not os.getenv(c, "").strip()]
+        def _have(name: str) -> bool:
+            if self.credentials is not None:
+                return bool(self.credentials.get(project_id, name))
+            return bool(os.getenv(name, "").strip())
+
+        missing = [c for c in (tool.requires_credentials or []) if not _have(c)]
         return {
             "tool": tool.name,
             "action": tool.description,

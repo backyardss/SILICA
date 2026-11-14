@@ -23,10 +23,12 @@ from .auth import (SESSION_COOKIE, check_operator_token, issue_session,
                    require_session, session_payload)
 from .autonomy import level_summary
 from .config import Settings, get_settings
+from .credentials import CATALOG, CATALOG_BY_KEY, CredentialStore
 from .db import Database
 from .gateway import ModelError, ModelGateway
 from .orchestrator import Orchestrator
-from .schemas import (CommandCreate, HumanActionUpdate, LoginRequest, ModelProbe,
+from .schemas import (CommandCreate, CredentialUpdate, HumanActionUpdate,
+                      LoginRequest, ModelProbe,
                       PaymentChange, PaymentSetup, ProjectCreate, ProjectUpdate,
                       SecretUpdate, SettingsUpdate, SyncAck, SyncPush, TaskAction)
 from .store import Store
@@ -54,7 +56,8 @@ async def lifespan(app: FastAPI):
     store = Store(db)
     gateway = ModelGateway(settings)
     registry = Registry()
-    orchestrator = Orchestrator(settings, store, registry, gateway)
+    credentials = CredentialStore(db)
+    orchestrator = Orchestrator(settings, store, registry, gateway, credentials=credentials)
     watchdog = Watchdog(settings, store, gateway)
 
     app.state.settings = settings
@@ -63,6 +66,7 @@ async def lifespan(app: FastAPI):
     app.state.gateway = gateway
     app.state.registry = registry
     app.state.orchestrator = orchestrator
+    app.state.credentials = credentials
     app.state.watchdog = watchdog
 
     # Preferences the operator set from the phone persist in the database, so a
@@ -573,6 +577,129 @@ async def update_secrets(body: SecretUpdate, request: Request, _: str = Depends(
                    summary=f"Provider credentials updated: {', '.join(updated)}")
     return {"ok": True, "updated": updated,
             "provider_status": settings.provider_status()}
+
+
+# ==================== credentials (per project and account-wide) ====================
+# Credential name -> Settings attribute, for the keys the model gateway reads.
+_MODEL_KEY_FIELDS = {
+    "GROQ_API_KEY": "groq_api_key",
+    "GEMINI_API_KEY": "gemini_api_key",
+    "CEREBRAS_API_KEY": "cerebras_api_key",
+    "GITHUB_MODELS_TOKEN": "github_models_token",
+    "MISTRAL_API_KEY": "mistral_api_key",
+    "OPENROUTER_API_KEY": "openrouter_api_key",
+    "OPENAI_API_KEY": "openai_api_key",
+    "OPENAI_BASE_URL": "openai_base_url",
+    "OPENAI_MODEL": "openai_model",
+    "OPENALEX_API_KEY": "openalex_api_key",
+    "POLLINATIONS_TOKEN": "pollinations_token",
+}
+
+
+def _cred_payload(store: CredentialStore, project_id: str) -> dict[str, Any]:
+    """The catalog plus this scope's status. Never includes a secret value."""
+    status = store.status(project_id)
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for item in CATALOG:
+        key = item["key"]
+        st = status[key]
+        entry = {
+            "key": key,
+            "label": item["label"],
+            "scope": item["scope"],
+            "free": item["free"],
+            "help": item["help"],
+            "unlocks": item["unlocks"],
+            "set": st["set"],
+            "source": st["source"],
+            "hint": st["hint"],
+            "here": st["source"] == ("project" if project_id else "global"),
+        }
+        groups.setdefault(item["group"], []).append(entry)
+    return {"project_id": project_id,
+            "groups": [{"group": g, "items": items} for g, items in groups.items()]}
+
+
+@app.get("/api/credentials")
+async def credentials_global(request: Request, _: str = Depends(require_session)):
+    """Account-wide credentials (model providers, research keys)."""
+    store: CredentialStore = request.app.state.credentials
+    return _cred_payload(store, "")
+
+
+@app.get("/api/projects/{project_id}/credentials")
+async def credentials_for_project(project_id: str, request: Request,
+                                  _: str = Depends(require_session)):
+    """Credentials for one project, plus what it inherits from the account."""
+    st: Store = request.app.state.store
+    if not st.get_project(project_id):
+        raise HTTPException(status_code=404, detail="project not found")
+    store: CredentialStore = request.app.state.credentials
+    return _cred_payload(store, project_id)
+
+
+@app.post("/api/credentials")
+async def set_credential(body: CredentialUpdate, request: Request,
+                         _: str = Depends(require_session)):
+    """Set or clear one credential. The value is stored server-side and encrypted.
+
+    A project-scoped credential overrides the account-wide one for that project
+    only, so two projects can hold different email accounts or publishing tokens.
+    """
+    if body.key not in CATALOG_BY_KEY:
+        raise HTTPException(status_code=400, detail=f"unknown credential: {body.key}")
+    scope_required = CATALOG_BY_KEY[body.key]["scope"]
+    project_id = ""
+    if body.scope == "project":
+        if scope_required == "global":
+            # A global-only credential set "per project" would be misleading:
+            # model keys are account-wide. Store it globally instead of silently
+            # creating a project row that nothing else reads.
+            project_id = ""
+        else:
+            project_id = request.headers.get("X-Project-Id", "").strip()
+            if not project_id:
+                raise HTTPException(status_code=400,
+                                    detail="X-Project-Id header required for a project credential")
+            st: Store = request.app.state.store
+            if not st.get_project(project_id):
+                raise HTTPException(status_code=404, detail="project not found")
+
+    store: CredentialStore = request.app.state.credentials
+    store.set(project_id, body.key, body.value)
+    action = "cleared" if body.value == "" else "set"
+
+    # A model-provider key is read by the gateway from `settings`, which is built
+    # from the environment at startup. Apply a global change to both now so the
+    # new key takes effect without a restart.
+    if project_id == "" and body.key in _MODEL_KEY_FIELDS:
+        settings: Settings = request.app.state.settings
+        setattr(settings, _MODEL_KEY_FIELDS[body.key], body.value)
+        os.environ[body.key] = body.value
+
+    st2: Store = request.app.state.store
+    st2.emit(project_id or None, None, None, "credential.updated",
+             summary=f"{body.key} {action} ({'project' if project_id else 'account-wide'})")
+    return {"ok": True, "key": body.key, "action": action,
+            "scope": "project" if project_id else "global",
+            "status": _cred_payload(store, project_id)}
+
+
+@app.delete("/api/credentials/{key}")
+async def delete_credential(key: str, request: Request, scope: str = "global",
+                            _: str = Depends(require_session)):
+    """Remove a credential from one scope."""
+    if key not in CATALOG_BY_KEY:
+        raise HTTPException(status_code=400, detail=f"unknown credential: {key}")
+    project_id = ""
+    if scope == "project":
+        project_id = request.headers.get("X-Project-Id", "").strip()
+        if not project_id:
+            raise HTTPException(status_code=400, detail="X-Project-Id header required")
+    store: CredentialStore = request.app.state.credentials
+    store.delete(project_id, key)
+    return {"ok": True, "key": key, "scope": scope,
+            "status": _cred_payload(store, project_id)}
 
 
 # ==================== payments (UPI, money in only) ====================

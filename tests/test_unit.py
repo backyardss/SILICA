@@ -2440,3 +2440,88 @@ def test_report_evidence_includes_the_artifacts_real_output():
     assert "seam mismatch: 1.72e-15" in evidence
     assert "mobius.svg" in evidence
     assert "generator: deterministic" in evidence
+
+
+# --------------------------------------------------------------------------
+# Credentials: per-project scoping, encryption at rest, and no leaking
+# --------------------------------------------------------------------------
+
+def test_credential_encrypt_roundtrip():
+    """A secret survives a store/read cycle and is not present as plaintext."""
+    from app.credentials import encrypt, decrypt
+
+    for value in ("", "sk-abc123456789", "a", "x" * 300):
+        assert decrypt(encrypt(value)) == value
+    blob = encrypt("shop@clothing.example")
+    assert "shop@clothing.example" not in blob
+
+
+def test_credential_project_overrides_global():
+    """A project value wins; a sibling project falls back to the account-wide one.
+
+    This is the whole point of the feature: two projects must be able to hold
+    different email accounts without one leaking into the other.
+    """
+    from app.credentials import CredentialStore
+
+    db = Database(os.path.join(tempfile.mkdtemp(), "c.db"))
+    cs = CredentialStore(db)
+    cs.set("", "SMTP_USER", "global@x.com")
+    cs.set("prj_a", "SMTP_USER", "a@x.com")
+
+    assert cs.get("prj_a", "SMTP_USER") == "a@x.com"
+    assert cs.get("prj_b", "SMTP_USER") == "global@x.com"
+    assert cs.source("prj_a", "SMTP_USER") == "project"
+    assert cs.source("prj_b", "SMTP_USER") == "global"
+
+    # Clearing the project value falls back to the account-wide one rather than
+    # leaving the project with nothing.
+    cs.set("prj_a", "SMTP_USER", "")
+    assert cs.get("prj_a", "SMTP_USER") == "global@x.com"
+
+
+def test_credential_status_never_returns_a_value():
+    from app.credentials import CredentialStore
+
+    db = Database(os.path.join(tempfile.mkdtemp(), "c.db"))
+    cs = CredentialStore(db)
+    cs.set("prj_a", "SMTP_PASSWORD", "hunter2secret")
+    status = cs.status("prj_a")
+
+    assert "hunter2secret" not in json.dumps(status)
+    assert status["SMTP_PASSWORD"]["set"] is True
+    assert status["SMTP_PASSWORD"]["source"] == "project"
+
+
+def test_credential_encrypted_at_rest():
+    """The database file must not contain the plaintext secret."""
+    from app.credentials import CredentialStore
+
+    path = os.path.join(tempfile.mkdtemp(), "c.db")
+    db = Database(path)
+    cs = CredentialStore(db)
+    cs.set("prj_a", "SMTP_PASSWORD", "plaintext-must-not-appear")
+    db._conn.commit()
+
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    assert b"plaintext-must-not-appear" not in raw
+    assert cs.get("prj_a", "SMTP_PASSWORD") == "plaintext-must-not-appear"
+
+
+def test_tool_context_uses_project_credential():
+    """ctx.credential() must read the project's value, not the environment."""
+    from app.credentials import CredentialStore
+    from app.tools.base import ToolContext
+
+    db = Database(os.path.join(tempfile.mkdtemp(), "c.db"))
+    cs = CredentialStore(db)
+    cs.set("prj_a", "GITHUB_TOKEN", "project-token")
+
+    ctx = ToolContext(project_id="prj_a", task_id="t", step_id="s",
+                      data_dir="/tmp", settings=Settings(), credentials=cs)
+    other = ToolContext(project_id="prj_b", task_id="t", step_id="s",
+                        data_dir="/tmp", settings=Settings(), credentials=cs)
+
+    assert ctx.credential("GITHUB_TOKEN") == "project-token"
+    assert other.credential("GITHUB_TOKEN") == ""

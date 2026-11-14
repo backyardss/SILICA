@@ -47,6 +47,99 @@ function toast(msg, kind = "info", ms = 3200) {
 }
 function badge(text, cls = "") { return `<span class="badge ${cls}">${esc(text)}</span>`; }
 
+/* Render the credentials catalog for one scope.
+ *
+ * `projectId` of null means the account-wide page. Values are write-only: the
+ * server sends back only whether a credential is set and a masked hint, so this
+ * never has a secret to display or leak.
+ */
+async function renderCredentials(root, projectId) {
+  if (!root) return;
+  let data = null;
+  try {
+    data = projectId ? await API.projectCredentials(projectId) : await API.credentials();
+  } catch (e) {
+    root.innerHTML = `<p class="muted">Could not load credentials: ${esc(e.message)}</p>`;
+    return;
+  }
+  const where = projectId ? "this project" : "every project";
+
+  const groupHtml = data.groups.map((g) => `
+    <div class="card">
+      <h3>${esc(g.group)}</h3>
+      ${g.items.map((it) => credRow(it, projectId)).join("")}
+    </div>`).join("");
+
+  root.innerHTML = `
+    <div class="card">
+      <h3>Credentials for ${esc(where)}</h3>
+      <p class="small muted">Set a key here and the agent uses it for
+        ${projectId ? "this project only. Another project keeps its own." : "every project."}
+        Values are encrypted on the server and are never shown again after saving —
+        you will only see whether one is set. A project value overrides an
+        account-wide one.</p>
+      <p class="small muted">Free tiers are marked. Nothing here costs money unless you
+        choose a paid key yourself.</p>
+    </div>
+    ${groupHtml}`;
+
+  $$("[data-cred-save]", root).forEach((btn) => btn.onclick = async () => {
+    const key = btn.dataset.credSave;
+    const input = $(`#cred-input-${CSS.escape(key)}`, root);
+    const value = (input.value || "").trim();
+    if (!value) { toast("Enter a value first.", "warn"); return; }
+    btn.disabled = true;
+    try {
+      await API.setCredential(key, value, projectId ? "project" : "global", projectId);
+      input.value = "";
+      toast(`${key} saved.`, "ok");
+      await renderCredentials(root, projectId);
+    } catch (e) {
+      toast(`Could not save: ${e.message}`, "err");
+    } finally { btn.disabled = false; }
+  });
+
+  $$("[data-cred-clear]", root).forEach((btn) => btn.onclick = async () => {
+    const key = btn.dataset.credClear;
+    const scope = btn.dataset.credScope;
+    if (!confirm(`Remove ${key} from ${scope}? The agent will stop using it.`)) return;
+    try {
+      await API.deleteCredential(key, scope, projectId);
+      toast(`${key} removed.`, "ok");
+      await renderCredentials(root, projectId);
+    } catch (e) { toast(`Could not remove: ${e.message}`, "err"); }
+  });
+}
+
+function credRow(it, projectId) {
+  const state = it.set
+    ? badge(`set · ${it.source}`, it.source === "project" ? "ok" : it.source === "global" ? "" : "muted")
+    : badge("not set", "muted");
+  // A credential inherited from the account can be cleared here only if it was
+  // set here; otherwise point at where it actually lives.
+  const clearable = it.set && ((projectId && it.source === "project") ||
+                               (!projectId && it.source === "global"));
+  const free = it.free ? `<span class="chip">free tier</span>` : `<span class="chip warn">paid</span>`;
+  return `
+    <div class="cred-row" data-key="${esc(it.key)}">
+      <div class="row gap wrap">
+        <span class="grow"><strong>${esc(it.label)}</strong>
+          <span class="muted small">· ${esc(it.key)}</span></span>
+        ${free} ${state}
+      </div>
+      <div class="small muted">${esc(it.help)}
+        ${it.hint ? ` · current: ${esc(it.hint)}` : ""}
+        ${it.unlocks && it.unlocks.length ? ` · enables: ${it.unlocks.map(esc).join(", ")}` : ""}</div>
+      <div class="row gap wrap">
+        <input id="cred-input-${esc(it.key)}" type="password" autocomplete="off"
+          placeholder="Paste value to set" class="grow">
+        <button class="btn tiny primary" data-cred-save="${esc(it.key)}">Save</button>
+        ${clearable ? `<button class="btn tiny" data-cred-clear="${esc(it.key)}"
+          data-cred-scope="${esc(it.source)}">Remove</button>` : ""}
+      </div>
+    </div>`;
+}
+
 /* ---------------- boot ---------------- */
 document.addEventListener("DOMContentLoaded", async () => {
   await DB.openDb();
@@ -94,12 +187,13 @@ function bindGlobal() {
   });
   $$(".nav-btn").forEach((btn) => btn.addEventListener("click", () => switchView(btn.dataset.view)));
   $$("[data-goto]").forEach((el) => el.addEventListener("click", () => switchView(el.dataset.goto)));
-  $("#logout-btn").addEventListener("click", async () => {
+  const bind = (sel, handler) => { const el = $(sel); if (el) el.addEventListener("click", handler); };
+  bind("#logout-btn", async () => {
     try { await API.logout(); } catch {}
     location.reload();
   });
-  $("#sync-now").addEventListener("click", () => syncNow(true));
-  $("#global-pause").addEventListener("click", toggleGlobalPause);
+  bind("#sync-now", () => syncNow(true));
+  bind("#global-pause", toggleGlobalPause);
   const retryBtn = $("#retry-connection");
   if (retryBtn) retryBtn.addEventListener("click", retryConnection);
 }
@@ -536,9 +630,30 @@ async function renderWorkspace() {
   html += `<div class="card"><h3>Human actions for this project (${actions.length})</h3>` +
     (actions.length ? actions.map(actionRow).join("") : `<p class="muted small">None.</p>`) + `</div>`;
 
+  html += `<div class="card">
+    <div class="row gap wrap">
+      <h3 class="grow">This project's accounts &amp; keys</h3>
+      <button class="btn tiny" id="toggle-project-creds">Show</button>
+    </div>
+    <p class="small muted">Email accounts, publishing tokens and shop logins the agent
+      should use for <strong>${esc(project ? project.name : "this project")}</strong>.
+      Keep them here so a different project never uses them by accident.</p>
+    <div id="project-creds" style="display:none"></div>
+  </div>`;
+
   root.innerHTML = html;
   bindTaskButtons();
   $$("[data-reports]").forEach((b) => b.onclick = () => showFiles(pid, b.dataset.reports));
+  const credToggle = $("#toggle-project-creds");
+  if (credToggle) {
+    credToggle.onclick = async () => {
+      const box = $("#project-creds");
+      const showing = box.style.display !== "none";
+      box.style.display = showing ? "none" : "block";
+      credToggle.textContent = showing ? "Show" : "Hide";
+      if (!showing) await renderCredentials(box, pid);
+    };
+  }
 }
 
 function stepRow(s) {
@@ -788,6 +903,16 @@ async function renderSettings() {
         <button class="btn" id="probe-model">Test model</button>
         <pre id="probe-result" class="preview"></pre>
       </details>
+    </div>
+
+    <div class="card">
+      <div class="row gap wrap">
+        <h3 class="grow">Account-wide credentials</h3>
+        <button class="btn tiny" id="toggle-global-creds">Show</button>
+      </div>
+      <p class="small muted">Model providers and research keys that apply to every project.
+        Per-project accounts (email, publishing, shops) live in each project's workspace.</p>
+      <div id="global-creds" style="display:none"></div>
     </div>
 
     <div class="card">
@@ -1127,6 +1252,14 @@ function bindSettings(s) {
       out.textContent = "Saved. This applies to the next task.";
       toast("Operator settings saved", "ok");
     } catch (e) { out.textContent = "Failed: " + e.message; }
+  };
+  const credToggle = $("#toggle-global-creds");
+  if (credToggle) credToggle.onclick = async () => {
+    const box = $("#global-creds");
+    const showing = box.style.display !== "none";
+    box.style.display = showing ? "none" : "block";
+    credToggle.textContent = showing ? "Show" : "Hide";
+    if (!showing) await renderCredentials(box, null);
   };
   const watchdogRun = $("#watchdog-run");
   if (watchdogRun) watchdogRun.onclick = async () => {

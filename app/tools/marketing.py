@@ -80,7 +80,7 @@ class ToolResearchAds(Tool):
             countries = [countries]
         countries = [str(c).upper()[:2] for c in countries]
         limit = min(int(args.get("limit", 20)), 50)
-        token = _env("META_ACCESS_TOKEN")
+        token = ctx.credential("META_ACCESS_TOKEN")
         # The public library endpoint accepts a bare access token of the app id form;
         # without a token the documented behaviour is to return public records only.
         params = {"search_terms": query, "ad_reached_countries": f"[{','.join(chr(34)+c+chr(34) for c in countries)}]",
@@ -160,8 +160,8 @@ class ToolSocialInsights(Tool):
     requires_credentials = ["IG_USER_ID", "META_ACCESS_TOKEN"]
 
     async def run(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        ig_id = _env("IG_USER_ID")
-        token = _env("META_ACCESS_TOKEN")
+        ig_id = ctx.credential("IG_USER_ID")
+        token = ctx.credential("META_ACCESS_TOKEN")
         if not (ig_id and token):
             return _missing("IG_USER_ID", "social_insights",
                             "Connect an Instagram professional account to a Meta app, then set "
@@ -303,9 +303,9 @@ class ToolLaunchAdCampaign(Tool):
     requires_credentials = ["META_ACCESS_TOKEN", "META_AD_ACCOUNT_ID", "META_PAGE_ID"]
 
     async def run(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        token = _env("META_ACCESS_TOKEN")
-        account = _env("META_AD_ACCOUNT_ID")
-        page = _env("META_PAGE_ID")
+        token = ctx.credential("META_ACCESS_TOKEN")
+        account = ctx.credential("META_AD_ACCOUNT_ID")
+        page = ctx.credential("META_PAGE_ID")
         if not (token and account and page):
             return _missing("META_ACCESS_TOKEN", "launch_ad_campaign",
                             "Create a Meta app with the ads_management permission, get an ad "

@@ -2,13 +2,13 @@
  * HTTP-only cookie set by the server after login. */
 const BASE = "";
 
-async function request(path, { method = "GET", body = null, timeoutMs = 20000 } = {}) {
+async function request(path, { method = "GET", body = null, timeoutMs = 20000, headers = {} } = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const resp = await fetch(BASE + path, {
       method,
-      headers: body ? { "Content-Type": "application/json" } : {},
+      headers: body ? { "Content-Type": "application/json", ...headers } : { ...headers },
       body: body ? JSON.stringify(body) : null,
       credentials: "same-origin",
       signal: controller.signal,
@@ -29,7 +29,10 @@ async function request(path, { method = "GET", body = null, timeoutMs = 20000 } 
   }
 }
 
-const API = {
+/* Named `api` (not `API`) on purpose: app.js declares a global `const API`.
+ * Both files are classic scripts sharing one global scope, so a second `const
+ * API` here would make app.js throw a SyntaxError and never run. */
+const api = {
   request,
   login: (token) => request("/api/auth/login", { method: "POST", body: { token } }),
   logout: () => request("/api/auth/logout", { method: "POST" }),
@@ -70,6 +73,15 @@ const API = {
   settings: () => request("/api/settings"),
   updateSettings: (patch) => request("/api/settings", { method: "PATCH", body: patch }),
   updateSecrets: (patch) => request("/api/settings/secrets", { method: "POST", body: patch }),
+
+  credentials: () => request("/api/credentials"),
+  projectCredentials: (pid) => request(`/api/projects/${pid}/credentials`),
+  setCredential: (key, value, scope, projectId) =>
+    request("/api/credentials", { method: "POST", body: { key, value, scope },
+      headers: projectId ? { "X-Project-Id": projectId } : {} }),
+  deleteCredential: (key, scope, projectId) =>
+    request(`/api/credentials/${encodeURIComponent(key)}?scope=${scope}`,
+      { method: "DELETE", headers: projectId ? { "X-Project-Id": projectId } : {} }),
   tools: () => request("/api/tools"),
   connectors: () => request("/api/connectors"),
   payments: () => request("/api/payments"),
@@ -82,4 +94,4 @@ const API = {
   exportServer: () => request("/api/export", { timeoutMs: 60000 }),
 };
 
-window.OperatorAPI = API;
+window.OperatorAPI = api;

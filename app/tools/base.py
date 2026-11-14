@@ -1,6 +1,7 @@
 """Tool base types."""
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -36,6 +37,18 @@ class ToolContext:
     gateway: Any = None
     store: Any = None
     workspace: str = ""
+    credentials: Any = None
+
+    def credential(self, name: str) -> str:
+        """Resolve a credential for this project.
+
+        Order: this project, then the account-wide value, then the process
+        environment. Tools must call this rather than os.getenv so a project's
+        own email account or publishing token is the one that is used.
+        """
+        if self.credentials is not None:
+            return self.credentials.get(self.project_id, name)
+        return (os.getenv(name) or "").strip()
 
 
 class Tool:

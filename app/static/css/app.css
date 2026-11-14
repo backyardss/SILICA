@@ -108,6 +108,9 @@ input[type="checkbox"] { width: auto; }
 .finding { border-top: 1px solid var(--line); padding: 8px 0; }
 .action { border-left: 3px solid var(--line); }
 .tool { align-items: flex-start; border-top: 1px solid var(--line); padding: 8px 0; }
+.cred-row { border-top: 1px solid var(--line); padding: 10px 0; display: grid; gap: 6px; }
+.cred-row input { width: 100%; }
+.chip.warn { background: #4a2b12; color: #ffcf99; }
 
 .preview { background: #0a0f1e; border: 1px solid var(--line); border-radius: 10px;
   padding: 10px; overflow-x: auto; font-size: 0.78rem; white-space: pre-wrap; word-break: break-word; }

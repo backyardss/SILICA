@@ -92,6 +92,18 @@ class ModelProbe(BaseModel):
     prompt: str = Field(default="Reply with the single word: ready", max_length=2000)
 
 
+class CredentialUpdate(BaseModel):
+    """Set or clear one credential. `scope` is 'project' or 'global'.
+
+    A `value` of "" clears it. The value is written server-side only and is
+    never echoed back to the client.
+    """
+
+    key: str = Field(min_length=1, max_length=80)
+    value: str = Field(default="", max_length=4000)
+    scope: str = Field(default="project", pattern="^(project|global)$")
+
+
 class PaymentSetup(BaseModel):
     """First-time UPI setup. The password is stored only as a PBKDF2 hash."""
 

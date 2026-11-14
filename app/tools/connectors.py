@@ -110,7 +110,7 @@ class ToolPushToGithub(Tool):
                     ok=False, error=f"refusing to push likely-secret file: {p.name}",
                     summary="push_to_github: secret file in tree")
 
-        token = _env("GITHUB_TOKEN")
+        token = ctx.credential("GITHUB_TOKEN")
         if not token:
             return _missing("GITHUB_TOKEN", "push_to_github",
                             "Create a token at https://github.com/settings/tokens with the "
@@ -251,7 +251,7 @@ class ToolDeployRender(Tool):
     requires_credentials = ["RENDER_API_KEY"]
 
     async def run(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        key = _env("RENDER_API_KEY")
+        key = ctx.credential("RENDER_API_KEY")
         if not key:
             return _missing("RENDER_API_KEY", "deploy_render",
                             "Create an API key in the Render dashboard under Account Settings → "
@@ -378,9 +378,9 @@ class ToolWordpressPublish(Tool):
     requires_credentials = ["WORDPRESS_URL", "WORDPRESS_USER", "WORDPRESS_APP_PASSWORD"]
 
     async def run(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        base = _env("WORDPRESS_URL").rstrip("/")
-        user = _env("WORDPRESS_USER")
-        password = _env("WORDPRESS_APP_PASSWORD")
+        base = ctx.credential("WORDPRESS_URL").rstrip("/")
+        user = ctx.credential("WORDPRESS_USER")
+        password = ctx.credential("WORDPRESS_APP_PASSWORD")
         if not (base and user and password):
             return _missing("WORDPRESS_APP_PASSWORD", "wordpress_publish",
                             "In WordPress go to Users → Profile → Application Passwords, create "
@@ -446,7 +446,7 @@ class ToolConnectorStatus(Tool):
         rows = []
         for service, var, purpose, how in self._SERVICES:
             rows.append({"service": service, "credential": var, "enables": purpose,
-                         "connected": bool(_env(var)), "how_to_get": how})
+                         "connected": bool(ctx.credential(var)), "how_to_get": how})
         connected = [r["service"] for r in rows if r["connected"]]
         return ToolResult(
             ok=True,
