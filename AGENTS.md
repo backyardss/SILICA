@@ -171,6 +171,47 @@ otherwise block-buffered when redirected to a file.
 - `x-oauth-scopes` empty on `GITHUB_TOKEN` means it is an integration token: it can write to
   repositories it is installed on but cannot create new ones (`Resource not accessible by
   integration`). Check scopes before assuming a push failure is a code problem.
+- A model-planned task grew from 13 steps to 21 with the reactive loop on, because
+  `_dedupe_new_steps` compared only `(tool, args)`. The model re-proposes planned work by
+  paraphrasing the title and tweaking the query, so near-copies slipped through. It now also
+  drops a proposal whose normalised `(tool, title)` matches an existing step, and the reactor
+  prompt names "STILL PLANNED (not yet run)" as work that must not be re-proposed.
+- The task lease was a module constant of 120 s while a single step can be two model calls
+  (each with a 120 s timeout and up to 3 retries). A step could outlive its own claim, so a
+  second worker could pick the task up mid-step and repeat it. The lease is now
+  `Settings.lease_seconds` (default 600, `LEASE_SECONDS`) and the orchestrator renews it
+  immediately before planning and before every step.
+- Unit tests must not depend on the network. `_fresh()` now sets `reactive = False` and
+  `offline_mode = True`; the two provider-composition tests opt back out with
+  `s.offline_mode = False` and clear `github_models_token`, because a real token in the
+  environment otherwise changes which providers exist. Before this, a single
+  `orch.run_task()` in a unit test hung for minutes on a live model call.
+- An effectful tool that never set `consequence` used to fall through as `read` and run with
+  no approval, because the check read the attribute raw. `app/autonomy.py` now treats an
+  undeclared consequence on an `effects=True` tool as `reversible`, and an unrecognised
+  value as `consequential`. Silence about an effect is never consent to take it.
+
+## Operator autonomy
+
+Three knobs, all in `Settings` and on the Settings screen, all applied per task:
+
+- `autonomy` (`report` | `assist` | `operate`, default `assist`) - the main dial. It decides
+  whether a tool with an external effect waits for approval (`app/autonomy.py`). A read-only
+  tool never waits. A `reversible` tool waits below `operate`. A `consequential` tool
+  (spends money, contacts a third party, cannot be undone) always waits, at every level, and
+  still waits when `REQUIRE_APPROVAL_FOR_EFFECTS=0` - that switch is a preference, not a
+  guard. `app/orchestrator.py` calls `requires_approval()` at the gate.
+- `auto_continue` (default off) - after a task finishes cleanly the agent may queue ONE
+  follow-up task for the same project (`app/continuation.py`). It is refused while an open
+  human action exists, while the project is at `continue_budget`, and when the proposed
+  command duplicates one the project already ran. A self-queued task has
+  `origin='continuation'` and the workspace labels it "agent-started".
+- `reactive` (default on) - see `app/reactive.py`; the plan adapts after each real result.
+
+`app/context.py` compiles durable project memory (objective, prior commands, findings,
+computed numbers) so a follow-up command builds on earlier work instead of planning blind.
+It is passed to the model planner; `current_task_id` is excluded so the command being planned
+is not echoed back as history.
 
 ## Process supervision
 

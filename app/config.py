@@ -70,6 +70,13 @@ class Settings:
     tool_timeout: int = 60
     require_approval_for_effects: bool = True
 
+    # How long a worker's claim on a task stays valid without renewal. It must be
+    # longer than the slowest single step, or a second worker could claim a task
+    # the first is still running and repeat its work. A model call can take
+    # minutes (timeout x retries), so the default leaves generous headroom and the
+    # orchestrator renews it around every step.
+    lease_seconds: int = 600
+
     # How much the operator may do without asking, per task.
     #   report - gather evidence and produce a report; never act outside the app.
     #   assist - report, plus reversible actions (build, publish, deploy) once the
@@ -143,6 +150,7 @@ class Settings:
             max_concurrent_tasks=_int("MAX_CONCURRENT_TASKS", 2),
             tool_timeout=_int("TOOL_TIMEOUT", 60),
             require_approval_for_effects=_bool("REQUIRE_APPROVAL_FOR_EFFECTS", True),
+            lease_seconds=_int("LEASE_SECONDS", 600),
             autonomy=(os.getenv("AUTONOMY", "assist").strip().lower() or "assist"),
             reactive=_bool("REACTIVE", True),
             max_react_steps=_int("MAX_REACT_STEPS", 8),

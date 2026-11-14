@@ -2230,3 +2230,25 @@ def test_reactive_dedupe_catches_paraphrased_duplicate():
     ]
     fresh = orch._dedupe_new_steps(t["id"], proposed)
     assert [x["title"] for x in fresh] == ["Search supplier options"], fresh
+
+
+def test_lease_outlasts_a_slow_step():
+    """The claim must stay valid for longer than the slowest step.
+
+    A model call can take minutes (timeout x retries). If the lease were shorter
+    than a step, a second worker could claim the task mid-step and repeat work
+    that already had an external effect.
+    """
+    from app.orchestrator import Orchestrator
+
+    s, store, reg, gw = _fresh()
+    # Default must comfortably exceed a model call's worst case.
+    assert s.lease_seconds >= 300
+    # A step that renews its own claim is what keeps it alive; the accessor
+    # reflects the setting and never returns something unusably small.
+    orch = Orchestrator(s, store, reg, gw)
+    assert orch._lease() == s.lease_seconds
+    s.lease_seconds = 5
+    assert orch._lease() == 60
+    s.lease_seconds = 0
+    assert orch._lease() == 600

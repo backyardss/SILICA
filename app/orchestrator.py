@@ -31,9 +31,6 @@ from .store import Store
 from .tools import Registry
 from .tools.base import Tool, ToolContext
 
-LEASE_SECONDS = 120
-
-
 class Orchestrator:
     def __init__(self, settings: Settings, store: Store, registry: Registry,
                  gateway: ModelGateway):
@@ -112,6 +109,13 @@ class Orchestrator:
         finally:
             self._active.discard(task_id)
 
+    def _lease(self) -> int:
+        """How long this worker's claim stays valid, in seconds."""
+        try:
+            return max(60, int(getattr(self.settings, "lease_seconds", 600) or 600))
+        except (TypeError, ValueError):
+            return 600
+
     def _claim_next(self) -> dict[str, Any] | None:
         """Claim the next runnable task under a short lease."""
         if len(self._active) >= self.settings.max_concurrent_tasks:
@@ -127,7 +131,7 @@ class Orchestrator:
             if candidate["id"] in self._active:
                 continue
             self.store.update_task(candidate["id"], lease_owner=self.owner,
-                                   lease_expires=now + LEASE_SECONDS)
+                                   lease_expires=now + self._lease())
             return self.store.get_task(candidate["id"])
         return None
 
@@ -144,6 +148,9 @@ class Orchestrator:
         # 1) plan if needed
         if not task.get("plan"):
             self.store.set_task_state(task_id, "planning")
+            # Planning is a model call and can be slow; hold the claim across it.
+            self.store.update_task(task_id, lease_owner=self.owner,
+                                   lease_expires=time.time() + self._lease())
             plan, source = await self._make_plan(task)
             self.store.update_task(task_id, plan_json=json.dumps(plan),
                                    current_step=0)
@@ -183,9 +190,14 @@ class Orchestrator:
                 await asyncio.sleep(0.5)
                 continue
             stall_guard = 0
+            # Renew the claim right before the step, so the time a long step
+            # spends running does not eat into the lease and let another worker
+            # pick the task up and repeat the step.
+            self.store.update_task(task_id, lease_owner=self.owner,
+                                   lease_expires=time.time() + self._lease())
             await self._run_step(fresh, step)
             executed += 1
-            self.store.update_task(task_id, lease_expires=time.time() + LEASE_SECONDS)
+            self.store.update_task(task_id, lease_expires=time.time() + self._lease())
 
             # A step may have moved the task into a non-running state (approval,
             # pause, cancel). Respect that before deciding the task failed.
