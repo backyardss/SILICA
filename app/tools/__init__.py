@@ -60,6 +60,10 @@ class Registry:
     def names(self) -> list[str]:
         return sorted(self._tools)
 
+    def add(self, tool: Tool) -> None:
+        """Register a tool at runtime. Used for approved generated tools."""
+        self._tools[tool.name] = tool
+
     def all(self) -> list[Tool]:
         return list(self._tools.values())
 

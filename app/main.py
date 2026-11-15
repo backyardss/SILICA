@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -24,8 +25,10 @@ from .auth import (SESSION_COOKIE, check_operator_token, issue_session,
 from .autonomy import level_summary
 from .config import Settings, get_settings
 from .credentials import CATALOG, CATALOG_BY_KEY, CredentialStore
+from .providers_catalog import catalog_with_status
 from .db import Database
 from .gateway import ModelError, ModelGateway
+from .generated_tools import load_generated_tools
 from .orchestrator import Orchestrator
 from .schemas import (CommandCreate, CredentialUpdate, HumanActionUpdate,
                       LoginRequest, ModelProbe,
@@ -56,9 +59,17 @@ async def lifespan(app: FastAPI):
     store = Store(db)
     gateway = ModelGateway(settings)
     registry = Registry()
+    # Approved, vetted generated tools are added to the registry. Disabled by
+    # default, and each one is hash-checked against its approval first, so this
+    # is a no-op until the operator both enables the feature and approves a tool.
+    generated_loaded, generated_rejected = load_generated_tools(
+        settings.data_dir, store, enabled=getattr(settings, "generated_tools_enabled", False))
+    for loaded in generated_loaded:
+        registry.add(loaded.tool)
     credentials = CredentialStore(db)
     orchestrator = Orchestrator(settings, store, registry, gateway, credentials=credentials)
     watchdog = Watchdog(settings, store, gateway)
+    watchdog.registry = registry
 
     app.state.settings = settings
     app.state.db = db
@@ -68,6 +79,8 @@ async def lifespan(app: FastAPI):
     app.state.orchestrator = orchestrator
     app.state.credentials = credentials
     app.state.watchdog = watchdog
+    app.state.generated_rejected = [
+        {"file": r.path.name, "reason": r.reason} for r in generated_rejected]
 
     # Preferences the operator set from the phone persist in the database, so a
     # restart must re-apply them over the environment defaults.
@@ -487,6 +500,7 @@ async def get_settings_endpoint(request: Request, _: str = Depends(require_sessi
     store: Store = request.app.state.store
     return {
         "provider_status": settings.provider_status(),
+        "provider_catalog": catalog_with_status(settings.provider_status()),
         "default_provider": settings.default_provider,
         "models": {
             "groq": settings.groq_model, "gemini": settings.gemini_model,
@@ -792,6 +806,141 @@ async def list_tools(request: Request, _: str = Depends(require_session)):
     store: Store = request.app.state.store
     perms = store.db.get_setting("tool_permissions") or {}
     return {"tools": request.app.state.registry.descriptors(perms)}
+
+
+@app.get("/api/self-improvement")
+async def self_improvement_status(request: Request, _: str = Depends(require_session)):
+    """What the self-improvement machinery is doing, and what it has proposed.
+
+    Read-only. It reports the switches, the proposals waiting for a decision, and
+    any file that was rejected by static vetting, so the operator can see why a
+    tool they approved is not running.
+    """
+    settings: Settings = request.app.state.settings
+    store: Store = request.app.state.store
+    db = store.db
+    last = float(db.get_setting("tool_scout_last_run", 0) or 0)
+    proposals = []
+    for a in store.list_human_actions(status="open"):
+        notes = a.get("notes") or ""
+        if '"tool_proposal"' in notes:
+            try:
+                meta = json.loads(notes)
+            except (json.JSONDecodeError, TypeError):
+                meta = {}
+            proposals.append({
+                "id": a["id"], "title": a["title"], "description": a.get("description", ""),
+                "link": a.get("link", ""), "est_cost": a.get("est_cost", ""),
+                "evidence": a.get("evidence", ""), "slug": meta.get("slug", ""),
+                "consequence": meta.get("consequence", ""),
+                "source_url": meta.get("source_url", ""),
+            })
+    return {
+        "scout_enabled": bool(getattr(settings, "tool_scout_enabled", False)),
+        "scout_interval_days": int(getattr(settings, "tool_scout_interval_days", 30) or 30),
+        "generated_tools_enabled": bool(getattr(settings, "generated_tools_enabled", False)),
+        "last_scout_run": last or None,
+        "proposals": proposals,
+        "rejected": getattr(request.app.state, "generated_rejected", []),
+        "generated_tools_loaded": sorted(
+            n for n in request.app.state.registry.names()
+            if n in {p.get("slug") for p in proposals}),
+    }
+
+
+@app.post("/api/self-improvement/scout")
+async def run_scout_now(request: Request, _: str = Depends(require_session)):
+    """Run the tool scout immediately instead of waiting for its monthly slot."""
+    settings: Settings = request.app.state.settings
+    store: Store = request.app.state.store
+    gateway: ModelGateway = request.app.state.gateway
+    registry = request.app.state.registry
+
+    from .tool_scout import proposal_action_fields, scout_for_tool
+    from .tools.base import ToolContext
+    from .tools.research import ToolFetchPage
+
+    fetch_tool = ToolFetchPage()
+    ctx = ToolContext(project_id="", task_id="", step_id="scout", data_dir=str(settings.data_dir),
+                      settings=settings)
+
+    async def fetch(url: str):
+        return await fetch_tool.execute({"url": url, "max_chars": 400}, ctx)
+
+    recent = [t.get("command", "") for t in store.list_tasks(limit=15)]
+    proposal = await scout_for_tool(gateway, registry, recent, fetch=fetch)
+    store.db.set_setting("tool_scout_last_run", time.time())
+    if not proposal.propose:
+        store.emit(None, None, None, "tool_scout.no_proposal",
+                   summary=f"Scout found nothing to add: {proposal.reason}",
+                   data={"source": proposal.source}, verification="verified")
+        return {"proposed": False, "reason": proposal.reason, "source": proposal.source}
+    fields = proposal_action_fields(proposal)
+    fields["notes"] = json.dumps({
+        "kind": "tool_proposal", "slug": proposal.slug,
+        "consequence": proposal.consequence, "source_url": proposal.source_url,
+        "sketch": proposal.sketch,
+    })
+    action = store.add_human_action("", None, **fields)
+    store.emit(None, None, None, "tool_scout.proposed",
+               summary=f"Proposed tool '{proposal.name}' for review",
+               data={"slug": proposal.slug, "source_url": proposal.source_url},
+               verification="verified")
+    return {"proposed": True, "action_id": action["id"], "name": proposal.name,
+            "slug": proposal.slug, "source_url": proposal.source_url,
+            "source_verified": proposal.source_verified,
+            "source_status": proposal.source_status}
+
+
+@app.post("/api/self-improvement/approve")
+async def approve_proposed_tool(request: Request, _: str = Depends(require_session)):
+    """Record approval of a proposed tool and write it for vetting.
+
+    Approval is bound to the exact bytes written here: the loader recomputes the
+    hash and refuses if the file changed, so editing a tool after approval
+    invalidates the approval. This endpoint does not enable the tool - it is
+    loaded with tested=False and the operator must enable it in Settings.
+    """
+    body = await request.json()
+    action_id = str(body.get("action_id") or "")
+    source = str(body.get("source") or "")
+    store: Store = request.app.state.store
+    settings: Settings = request.app.state.settings
+
+    if not source.strip():
+        raise HTTPException(status_code=400, detail="no tool source supplied")
+
+    from .tool_safety import vet_tool_source
+    from .generated_tools import GENERATED_SUBDIR, source_hash
+    report = vet_tool_source(source)
+    if not report.ok:
+        # Refuse before writing: a tool that fails vetting must never reach disk
+        # in a loadable location, whatever the operator clicked.
+        return {"approved": False, "written": False,
+                "violations": report.violations, "summary": report.summary()}
+
+    slug = str(body.get("slug") or report.tool_name or "generated_tool")
+    slug = re.sub(r"[^a-z0-9_]+", "_", slug.lower()).strip("_")[:40] or "generated_tool"
+    target_dir = settings.data_dir / GENERATED_SUBDIR
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / f"{slug}.py"
+    target.write_text(source, encoding="utf-8")
+
+    store.emit(None, None, None, "tool.proposal.approved",
+               summary=f"Approved generated tool '{slug}'",
+               data={"slug": slug, "sha256": source_hash(source),
+                     "action_id": action_id, "vetting": report.declared},
+               approval="approved", verification="verified")
+    if action_id:
+        try:
+            store.update_human_action(action_id, status="done",
+                                      notes=f"Approved; written to {target.name}")
+        except Exception:  # noqa: BLE001 - the approval record is what matters
+            pass
+    return {"approved": True, "written": True, "slug": slug,
+            "file": target.name, "sha256": source_hash(source),
+            "note": "Written and vetted. It loads on the next restart, with "
+                    "tested=False; enable it in Settings to allow use."}
 
 
 @app.get("/api/connectors")

@@ -125,10 +125,66 @@ class Watchdog:
                 await self.sweep()
             except Exception as exc:  # a watchdog must never take the app down
                 self.state.last_error = f"{type(exc).__name__}: {exc}"
+            # The scout runs on its own, much longer cadence, checked each tick.
+            try:
+                await self.maybe_scout()
+            except Exception as exc:  # noqa: BLE001 - never take the app down
+                self.state.last_error = f"scout: {type(exc).__name__}: {exc}"
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=self.state.interval)
             except asyncio.TimeoutError:
                 continue
+
+    async def maybe_scout(self) -> None:
+        """Run the tool scout if it is due.
+
+        Due-ness is stored in the database, not in memory, so a restart does not
+        re-run the scout and a missed month is caught on the next tick. Disabled
+        by default: it spends model calls, so the operator turns it on.
+        """
+        if not getattr(self.settings, "tool_scout_enabled", False):
+            return
+        if self.gateway is None:
+            return
+        interval_days = int(getattr(self.settings, "tool_scout_interval_days", 30) or 30)
+        last = float(self.store.db.get_setting("tool_scout_last_run", 0) or 0)
+        now = time.time()
+        if now - last < interval_days * 86400:
+            return
+        # Claim the slot before the work, so a slow scout cannot be started twice
+        # by the next tick.
+        self.store.db.set_setting("tool_scout_last_run", now)
+
+        from .tool_scout import proposal_action_fields, scout_for_tool
+
+        recent = [t.get("command", "") for t in self.store.list_tasks(limit=15)]
+        proposal = await scout_for_tool(self.gateway, self._registry(), recent)
+        if not proposal.propose:
+            self.store.emit(None, None, None, "tool_scout.no_proposal",
+                            summary=f"Scout found nothing to add: {proposal.reason}",
+                            data={"source": proposal.source}, verification="verified")
+            return
+
+        fields = proposal_action_fields(proposal)
+        # The queue's columns are fixed; the proposal metadata rides in `notes`
+        # as JSON so the approval flow can find the slug and bind to its hash.
+        fields["notes"] = json.dumps({
+            "kind": "tool_proposal",
+            "slug": proposal.slug,
+            "consequence": proposal.consequence,
+            "source_url": proposal.source_url,
+            "sketch": proposal.sketch,
+        })
+        self.store.add_human_action("", None, **fields)
+        self.store.emit(None, None, None, "tool_scout.proposed",
+                        summary=f"Proposed tool '{proposal.name}' for review",
+                        data={"slug": proposal.slug, "source_url": proposal.source_url,
+                              "consequence": proposal.consequence},
+                        verification="verified")
+
+    def _registry(self) -> Any:
+        """The tool registry, if the app exposed one to the watchdog."""
+        return getattr(self, "registry", None)
 
     # -- one sweep ---------------------------------------------------------
 

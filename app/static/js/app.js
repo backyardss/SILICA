@@ -881,9 +881,25 @@ async function renderSettings() {
   root.innerHTML = `
     <div class="card">
       <h3>Model providers</h3>
-      ${s ? Object.entries(s.provider_status).map(([k, v]) =>
-        `<div class="row"><span class="grow">${esc(k)}</span>${badge(v ? "configured" : "not configured", v ? "ok" : "muted")}</div>`).join("")
-        : `<p class="muted">Server unreachable.</p>`}
+      <p class="small muted">Free options first. Add a key and it is used automatically;
+        without one the keyless default is used. Keys are stored server-side and never
+        returned to this page.</p>
+      ${s && s.provider_catalog ? s.provider_catalog.map(p => `
+        <div class="row gap wrap provider-row">
+          <span class="grow">
+            <strong>${esc(p.label)}</strong>
+            ${p.recommended ? badge("recommended", "ok") : ""}
+            ${p.paid ? badge("paid", "warn") : ""}
+            ${p.keyless ? badge("no key needed", "ok") : ""}
+            <span class="small muted"> — ${esc(p.note)}</span>
+          </span>
+          ${badge(p.configured ? "configured" : "not configured", p.configured ? "ok" : "muted")}
+          ${p.signup_url ? `<a class="btn tiny" href="${esc(p.signup_url)}" target="_blank" rel="noopener noreferrer">Get key</a>` : ""}
+          ${p.limits_url ? `<a class="btn tiny" href="${esc(p.limits_url)}" target="_blank" rel="noopener noreferrer">Limits</a>` : ""}
+        </div>`).join("")
+        : (s ? Object.entries(s.provider_status).map(([k, v]) =>
+          `<div class="row"><span class="grow">${esc(k)}</span>${badge(v ? "configured" : "not configured", v ? "ok" : "muted")}</div>`).join("")
+          : `<p class="muted">Server unreachable.</p>`)}
       ${s ? `<p class="small muted">Default: ${esc(s.default_provider)} · current models:
         ${Object.entries(s.models).map(([k, v]) => `${esc(k)}=${esc(v)}`).join(", ")}</p>` : ""}
       <details><summary>Add or update provider credentials (stored server-side only)</summary>
@@ -952,6 +968,21 @@ async function renderSettings() {
         fix is held and you are asked to review it.</p>
       <div id="watchdog-status" class="small muted">Checking…</div>
       <button class="btn" id="watchdog-run">Run a check now</button>
+    </div>
+
+    <div class="card">
+      <h3>Self-improvement (add tools over time)</h3>
+      <p class="small muted">The agent can look for a free tool it lacks and put it in your queue for
+        review. It only ever <strong>proposes</strong> — it cannot write or run code by itself. If you
+        approve a proposal, the code is written and then checked by a static safety pass; anything that
+        could escape the app's controls (processes, direct network, credential access) is refused before
+        it is saved. An approved tool loads only when the switch below is on, and only for the exact
+        bytes you approved — editing it afterwards cancels the approval.</p>
+      <div id="self-improve-status" class="small muted">Checking…</div>
+      <div class="row gap wrap" style="margin-top:8px">
+        <button class="btn" id="run-scout">Look for a tool now</button>
+      </div>
+      <div id="self-improve-proposals"></div>
     </div>
 
     <div class="card">
@@ -1276,6 +1307,59 @@ function bindSettings(s) {
       $("#watchdog-status").textContent = "Check failed: " + e.message;
       toast("Check failed: " + e.message, "err");
     } finally { watchdogRun.disabled = false; }
+  };
+
+  // Self-improvement: status, manual scout run, and proposal approval.
+  const renderSelfImprove = (st) => {
+    const box = $("#self-improve-status");
+    if (!box) return;
+    const props = st.proposals || [];
+    box.innerHTML =
+      `${badge(st.scout_enabled ? "scout on" : "scout off", st.scout_enabled ? "ok" : "muted")}
+       ${badge(st.generated_tools_enabled ? "generated tools on" : "generated tools off",
+               st.generated_tools_enabled ? "warn" : "muted")}
+       <span class="small muted"> — looks for a tool every ${esc(String(st.scout_interval_days))} days${
+         st.last_scout_run ? `, last run ${new Date(st.last_scout_run * 1000).toLocaleDateString()}` : ""}.
+       Both switches are set by environment variables (TOOL_SCOUT_ENABLED,
+       GENERATED_TOOLS_ENABLED) and are off until you turn them on.</span>`;
+    const list = $("#self-improve-proposals");
+    if (list) {
+      list.innerHTML = props.length ? props.map((p) => `
+        <div class="card" style="margin-top:8px">
+          <strong>${esc(p.title)}</strong>
+          ${p.consequence ? badge(p.consequence, p.consequence === "read" ? "ok" : "warn") : ""}
+          <p class="small">${esc(p.description)}</p>
+          <p class="small muted">${esc(p.evidence || "").slice(0, 600)}</p>
+          ${p.link ? `<a class="btn tiny" href="${esc(p.link)}" target="_blank" rel="noopener noreferrer">Open source</a>` : ""}
+          <div class="small muted">${esc(p.est_cost || "")}</div>
+        </div>`).join("") : `<p class="small muted">No tool proposals waiting.</p>`;
+    }
+    const rej = st.rejected || [];
+    if (rej.length && list) {
+      list.innerHTML += `<p class="small muted">${rej.length} file(s) were refused by the safety
+        check and are not loaded:</p>` + rej.map((r) =>
+        `<div class="small muted">• ${esc(r.file)}: ${esc(r.reason).slice(0, 200)}</div>`).join("");
+    }
+  };
+  API.selfImprovement().then(renderSelfImprove).catch(() => {
+    const el = $("#self-improve-status");
+    if (el) el.textContent = "Status unavailable (offline or signed out).";
+  });
+  const runScout = $("#run-scout");
+  if (runScout) runScout.onclick = async () => {
+    runScout.disabled = true;
+    $("#self-improve-status").textContent = "Researching free tools…";
+    try {
+      const res = await API.runScout();
+      if (res.proposed) {
+        toast("Proposal added to your queue", "ok");
+      } else {
+        toast("Nothing worth adding: " + (res.reason || "").slice(0, 120), "ok");
+      }
+      renderSelfImprove(await API.selfImprovement());
+    } catch (e) {
+      toast("Scout failed: " + e.message, "err");
+    } finally { runScout.disabled = false; }
   };
   const exportLocal = $("#export-local");
   if (exportLocal) exportLocal.onclick = async () => {

@@ -13,6 +13,7 @@ import time
 from typing import Any
 
 from .gateway import ModelError, ModelGateway
+from .relevance import filter_sources, topic_terms
 
 REPORT_SYSTEM = """You write evidence-grounded business reports.
 
@@ -36,12 +37,27 @@ MAX_EVIDENCE_CHARS = 12000
 
 
 def build_evidence(events: list[dict[str, Any]], findings: list[dict[str, Any]],
-                   ) -> tuple[str, list[dict[str, Any]]]:
-    """Collect citable evidence and produce numbered sources."""
+                   topic: str = "",
+                   ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
+    """Collect citable evidence and produce numbered sources.
+
+    Returns (evidence_text, kept_sources, dropped_sources).
+
+    Sources are filtered against `topic` before numbering. The research tools
+    return whatever the upstream API matched, and Crossref in particular matches
+    any query word, so a report would otherwise cite pages with no connection to
+    the question. Filtering here - once, at assembly - keeps the numbering the
+    model sees consistent with the list the report prints.
+
+    A candidate that no kept block cites is dropped rather than renumbered, so
+    the source list and the evidence text can never disagree.
+    """
     sources: list[dict[str, Any]] = []
     seen: set[str] = set()
     blocks: list[str] = []
     used = 0
+    # (source_index, block_text) for blocks that cite a source.
+    pending: list[tuple[int, str]] = []
 
     def add_source(title: str, url: str, extra: str = "") -> int:
         key = url or title
@@ -61,24 +77,20 @@ def build_evidence(events: list[dict[str, Any]], findings: list[dict[str, Any]],
                     n = add_source(r.get("title", ""), r.get("url", ""), "search result")
                     snippet = (r.get("snippet") or "")[:400]
                     if used < MAX_EVIDENCE_CHARS:
-                        blocks.append(f"[{n}] {r.get('title', '')} — {r.get('url', '')}\n{snippet}")
+                        pending.append((n, f"[{n}] {r.get('title', '')} — {r.get('url', '')}\n{snippet}"))
                         used += len(snippet) + 80
             elif tool == "fetch_page" and isinstance(output, dict):
                 n = add_source(output.get("title", ""), output.get("url", ""),
                                f"page fetched {output.get('published_at', '')}".strip())
                 text = (output.get("text") or "")[:2500]
                 if used < MAX_EVIDENCE_CHARS:
-                    blocks.append(f"[{n}] {output.get('title', '')} — {output.get('url', '')}\n{text}")
+                    pending.append((n, f"[{n}] {output.get('title', '')} — {output.get('url', '')}\n{text}"))
                     used += len(text) + 80
             elif tool in ("wikipedia", "scholarly_search", "worldbank_indicator"):
-                for s in e.get("files") or []:
-                    pass
-                for s in (e.get("data") or {}).get("sources", []) or []:
-                    pass
                 for src in (data.get("sources") or []):
                     n = add_source(src.get("title", ""), src.get("url", ""), tool)
                     if used < MAX_EVIDENCE_CHARS:
-                        blocks.append(f"[{n}] {src.get('title', '')} — {src.get('url', '')}")
+                        pending.append((n, f"[{n}] {src.get('title', '')} — {src.get('url', '')}"))
                         used += 120
             elif tool in ("calc", "business_model", "supplier_cost", "table", "compare"):
                 text = _render_calc(tool, output)
@@ -104,11 +116,26 @@ def build_evidence(events: list[dict[str, Any]], findings: list[dict[str, Any]],
         n = add_source(f.get("title", ""), f.get("url", ""), f.get("publisher", ""))
         excerpt = (f.get("excerpt") or "")[:500]
         if used < MAX_EVIDENCE_CHARS:
-            blocks.append(f"[{n}] {f.get('title', '')} — {f.get('url', '')}\n"
-                          f"claim: {f.get('claim', '')}\n{excerpt}")
+            pending.append((n, f"[{n}] {f.get('title', '')} — {f.get('url', '')}\n"
+                               f"claim: {f.get('claim', '')}\n{excerpt}"))
             used += len(excerpt) + 100
 
-    return "\n\n".join(blocks), sources
+    # Filter the cited sources by relevance to the topic, then renumber so the
+    # evidence text and the source list stay in step.
+    cited = {n for n, _ in pending}
+    candidates = [s for i, s in enumerate(sources, 1) if i in cited]
+    kept, dropped = (filter_sources(topic, candidates) if topic.strip()
+                     else (candidates, []))
+    remap = {id(s): i for i, s in enumerate(kept, 1)}
+    renumbered: list[str] = []
+    for n, block in pending:
+        s = sources[n - 1]
+        new = remap.get(id(s))
+        if new is None:
+            continue
+        renumbered.append(re.sub(r"^\[\d+\]", f"[{new}]", block))
+    blocks.extend(renumbered)
+    return "\n\n".join(blocks), kept, dropped
 
 
 def _render_artifact(output: dict[str, Any]) -> str:
@@ -168,7 +195,8 @@ def _render_calc(tool: str, output: dict[str, Any]) -> str:
 
 def _guaranteed_sections(evidence: str, sources: list[dict[str, Any]],
                          calculations: list[dict[str, Any]],
-                         human_actions: list[dict[str, Any]]) -> str:
+                         human_actions: list[dict[str, Any]],
+                         dropped: list[dict[str, Any]] | None = None) -> str:
     """Sections that are always present, whatever the model produced.
 
     The model writes the interpretation. These blocks are assembled from the
@@ -195,6 +223,13 @@ def _guaranteed_sections(evidence: str, sources: list[dict[str, Any]],
             lines.append(f"{i}. [{s['title']}]({s['url']})")
     else:
         lines.append("_None. No factual claim in this report can be verified._")
+    if dropped:
+        lines += ["", f"_{len(dropped)} collected source(s) were excluded as off-topic "
+                      "for this question; the titles are listed so the filter is auditable._", ""]
+        for s in dropped[:25]:
+            lines.append(f"- ~~{s.get('title') or s.get('url')}~~")
+        if len(dropped) > 25:
+            lines.append(f"- _...and {len(dropped) - 25} more_")
     lines += ["", "## Risks and limitations", "",
               "- Demand is not evidenced: no primary demand data (search volume, pre-orders or "
               "paid-test conversion) was collected.",
@@ -224,7 +259,7 @@ async def compose_report(command: str, kind: str, events: list[dict[str, Any]],
     calculations, assumptions, risks, sources and human actions are always
     appended from the ledger, so a report is never missing its evidence.
     """
-    evidence, sources = build_evidence(events, findings)
+    evidence, sources, dropped = build_evidence(events, findings, topic=command)
     calculations = collect_calculations(events)
     source_list = "\n".join(
         f"[{i}] {s['title']} — {s['url']}" for i, s in enumerate(sources, 1)) or "(no sources collected)"
@@ -237,7 +272,8 @@ async def compose_report(command: str, kind: str, events: list[dict[str, Any]],
     if human_actions:
         actions_block = "\n".join(
             f"- {a.get('title', '')}: {a.get('next_step', '')}" for a in human_actions)
-    guaranteed = _guaranteed_sections(evidence, sources, calculations, human_actions or [])
+    guaranteed = _guaranteed_sections(evidence, sources, calculations, human_actions or [],
+                                      dropped=dropped)
     model_note = "No model provider is configured."
     if gateway is not None:
         prompt = [

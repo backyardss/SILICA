@@ -115,6 +115,14 @@ class Settings:
     watchdog_enabled: bool = True
     watchdog_interval: int = 300
 
+    # Self-improvement. The scout researches a free tool and queues a proposal
+    # for the operator; it never writes or runs code itself. Generated tools are
+    # loaded only when this is enabled AND the operator approved that exact
+    # source, so the default state runs nothing the operator has not seen.
+    tool_scout_enabled: bool = False
+    tool_scout_interval_days: int = 30
+    generated_tools_enabled: bool = False
+
     version: str = "1.0.0"
 
     @classmethod
@@ -160,6 +168,9 @@ class Settings:
             max_step_repairs=_int("MAX_STEP_REPAIRS", 2),
             watchdog_enabled=_bool("WATCHDOG_ENABLED", True),
             watchdog_interval=_int("WATCHDOG_INTERVAL", 300),
+            tool_scout_enabled=_bool("TOOL_SCOUT_ENABLED", False),
+            tool_scout_interval_days=_int("TOOL_SCOUT_INTERVAL_DAYS", 30),
+            generated_tools_enabled=_bool("GENERATED_TOOLS_ENABLED", False),
         )
         s.data_dir.mkdir(parents=True, exist_ok=True)
         return s

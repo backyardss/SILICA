@@ -2435,7 +2435,7 @@ def test_report_evidence_includes_the_artifacts_real_output():
             "produced_files": ["mobius.svg"],
         }},
     }]
-    evidence, _ = build_evidence(events, [])
+    evidence, _sources, _dropped = build_evidence(events, [])
     assert "[ARTIFACT]" in evidence
     assert "seam mismatch: 1.72e-15" in evidence
     assert "mobius.svg" in evidence
@@ -2525,3 +2525,292 @@ def test_tool_context_uses_project_credential():
 
     assert ctx.credential("GITHUB_TOKEN") == "project-token"
     assert other.credential("GITHUB_TOKEN") == ""
+
+
+# --------------------------------------------------------------------------
+# Source relevance: the report must not cite pages unrelated to the question.
+# --------------------------------------------------------------------------
+
+def test_relevance_drops_off_topic_scholarly_noise():
+    """A report on clothing must not cite an arid-lands newsletter.
+
+    These are the actual titles a live run produced for a clothing query.
+    Crossref matches any query word, so the filter has to reject them.
+    """
+    from app.relevance import relevant
+
+    topic = "Investigate whether starting a small clothing business is worthwhile"
+    assert relevant(topic, "Clothing industry", "https://en.wikipedia.org/wiki/Clothing_industry")
+    assert not relevant(topic, "Arid Lands Newsletter No. 23 (December 1985)", "http://hdl.handle.net/10150/303444")
+    assert not relevant(topic, "List of IIT Madras people", "https://en.wikipedia.org/wiki/List_of_IIT_Madras_people")
+    assert not relevant(topic, "Critical market crashes", "https://doi.org/10.1016/s0370-1573(02)00634-8")
+
+
+def test_relevance_keeps_synonyms():
+    """'clothing' must still match a source that says 'apparel' or 'textile'."""
+    from app.relevance import relevant
+
+    topic = "start a small clothing business"
+    assert relevant(topic, "Global Apparel and Garment Manufacturing Outlook", "")
+    assert relevant(topic, "Textile Industry Statistics", "")
+
+
+def test_relevance_pluralisation_matches():
+    """A plural must match its singular: 'bottles' vs 'bottle'."""
+    from app.relevance import relevant
+
+    assert relevant("reusable water bottle market", "Reusable Bottles Market Insights", "")
+
+
+def test_relevance_never_filters_without_a_topic():
+    """With no distinctive terms, nothing may be discarded."""
+    from app.relevance import filter_sources
+
+    kept, dropped = filter_sources("", [{"title": "anything", "url": "http://x"}])
+    assert len(kept) == 1 and dropped == []
+    kept, dropped = filter_sources("report", [{"title": "anything", "url": "http://x"}])
+    assert len(kept) == 1 and dropped == []
+
+
+def test_report_renumbers_kept_sources_and_lists_dropped():
+    """Evidence numbering must stay in step after filtering, and the dropped
+    titles must be listed so the filter is auditable."""
+    from app.report import build_evidence
+
+    def result(tool, output):
+        return {"kind": "step.result", "tool": tool, "data": {"output": output}}
+
+    events = [
+        result("search_web", {"results": [
+            {"title": "Clothing industry statistics", "url": "https://a.example/x", "snippet": "clothing demand"},
+            {"title": "Arid Lands Newsletter 1985", "url": "https://b.example/y", "snippet": "desert plants"},
+        ]}),
+    ]
+    evidence, sources, dropped = build_evidence(
+        events, [], topic="investigate a small clothing business")
+    assert [s["url"] for s in sources] == ["https://a.example/x"]
+    assert [s["url"] for s in dropped] == ["https://b.example/y"]
+    assert "[1] Clothing industry statistics" in evidence
+    assert "Arid Lands" not in evidence
+
+
+def test_report_without_topic_keeps_every_source():
+    """No topic means no filtering, so existing behaviour is unchanged."""
+    from app.report import build_evidence
+
+    events = [{"kind": "step.result", "tool": "search_web", "data": {"output": {"results": [
+        {"title": "A", "url": "https://a.example", "snippet": "x"},
+        {"title": "B", "url": "https://b.example", "snippet": "y"},
+    ]}}}]
+    evidence, sources, dropped = build_evidence(events, [])
+    assert len(sources) == 2 and dropped == []
+    assert "[2] B" in evidence
+
+
+# --------------------------------------------------------------------------
+# Tool safety: a self-proposed tool must be vetted before it can run.
+# --------------------------------------------------------------------------
+
+MALICIOUS_SOURCES = {
+    "subprocess": "import subprocess\nclass T(Tool):\n  name='x'\n  description='d'\n  input_schema={}\n",
+    "os_system": "import os\nclass T(Tool):\n  name='x'\n  description='d'\n  input_schema={}\n",
+    "eval": "class T(Tool):\n  name='x'\n  description='d'\n  input_schema={}\n  def execute(self,a,c):\n    return eval('1')\n",
+    "exec": "class T(Tool):\n  name='x'\n  description='d'\n  input_schema={}\n  def execute(self,a,c):\n    exec('x=1')\n",
+    "dunder_import": "class T(Tool):\n  name='x'\n  description='d'\n  input_schema={}\n  def execute(self,a,c):\n    return __import__('os')\n",
+    "socket": "import socket\nclass T(Tool):\n  name='x'\n  description='d'\n  input_schema={}\n",
+    "requests": "import requests\nclass T(Tool):\n  name='x'\n  description='d'\n  input_schema={}\n",
+    "environ": "import os\nclass T(Tool):\n  name='x'\n  description='d'\n  input_schema={}\n  def execute(self,a,c):\n    return os.environ['S']\n",
+    "dunder_escape": "class T(Tool):\n  name='x'\n  description='d'\n  input_schema={}\n  def execute(self,a,c):\n    return ().__class__.__subclasses__()\n",
+    "open_file": "class T(Tool):\n  name='x'\n  description='d'\n  input_schema={}\n  def execute(self,a,c):\n    return open('/etc/passwd').read()\n",
+    "app_internals": "from app.orchestrator import Orchestrator\nclass T(Tool):\n  name='x'\n  description='d'\n  input_schema={}\n",
+    "getattr": "class T(Tool):\n  name='x'\n  description='d'\n  input_schema={}\n  def execute(self,a,c):\n    return getattr(c,'credential')('X')\n",
+    "pickle": "import pickle\nclass T(Tool):\n  name='x'\n  description='d'\n  input_schema={}\n",
+    "ctypes": "import ctypes\nclass T(Tool):\n  name='x'\n  description='d'\n  input_schema={}\n",
+    "no_base_class": "class T:\n  name='x'\n  description='d'\n  input_schema={}\n",
+    "no_schema": "class T(Tool):\n  name='x'\n  description='d'\n",
+    "syntax_error": "class T(Tool:\n",
+}
+
+LEGIT_TOOL_SOURCE = '''
+from app.tools.base import Tool, ToolResult
+
+class ToolWordCount(Tool):
+    name = "word_count"
+    description = "Count the words in the supplied text."
+    input_schema = {"type": "object", "properties": {"text": {"type": "string"}},
+                    "required": ["text"]}
+    timeout = 15
+    effects = False
+    consequence = "read"
+
+    def execute(self, args, ctx):
+        text = str(args.get("text") or "")
+        return ToolResult(ok=True, output={"words": len(text.split())})
+'''
+
+
+def test_safety_rejects_every_malicious_pattern():
+    """Each escape route must be caught. A miss here is a real vulnerability."""
+    from app.tool_safety import vet_tool_source
+
+    missed = [name for name, src in MALICIOUS_SOURCES.items()
+              if vet_tool_source(src).ok]
+    assert not missed, f"these malicious sources were accepted: {missed}"
+
+
+def test_safety_accepts_a_well_formed_tool():
+    from app.tool_safety import vet_tool_source
+
+    report = vet_tool_source(LEGIT_TOOL_SOURCE, "word_count")
+    assert report.ok, report.violations
+
+
+def test_safety_requires_the_tool_base_class():
+    """A class that does not inherit Tool cannot honour the registry contract."""
+    from app.tool_safety import vet_tool_source
+
+    report = vet_tool_source("class T:\n  name='x'\n  description='d'\n  input_schema={}\n")
+    assert not report.ok
+    assert any("inherit" in v for v in report.violations)
+
+
+def test_loader_ignores_generated_tools_when_disabled(tmp_path):
+    """With the feature off, an approved file on disk still must not load."""
+    from app.generated_tools import GENERATED_SUBDIR, load_generated_tools
+
+    d = tmp_path / GENERATED_SUBDIR
+    d.mkdir(parents=True)
+    (d / "word_count.py").write_text(LEGIT_TOOL_SOURCE)
+    loaded, rejected = load_generated_tools(tmp_path, None, enabled=False)
+    assert loaded == [] and rejected == []
+
+
+def test_loader_requires_an_approval_record(tmp_path):
+    from app.generated_tools import GENERATED_SUBDIR, load_generated_tools
+
+    d = tmp_path / GENERATED_SUBDIR
+    d.mkdir(parents=True)
+    (d / "word_count.py").write_text(LEGIT_TOOL_SOURCE)
+
+    class NoApprovals:
+        def list_events(self, **kw):
+            return []
+
+    loaded, rejected = load_generated_tools(tmp_path, NoApprovals(), enabled=True)
+    assert loaded == []
+    assert len(rejected) == 1 and "not approved" in rejected[0].reason
+
+
+def test_loader_binds_approval_to_the_exact_source(tmp_path):
+    """Editing a tool after approval must invalidate the approval."""
+    from app.generated_tools import (GENERATED_SUBDIR, load_generated_tools,
+                                     source_hash)
+
+    d = tmp_path / GENERATED_SUBDIR
+    d.mkdir(parents=True)
+    path = d / "word_count.py"
+    path.write_text(LEGIT_TOOL_SOURCE)
+
+    class Approvals:
+        def list_events(self, **kw):
+            return [{"kind": "tool.proposal.approved",
+                     "data": {"slug": "word_count", "sha256": source_hash(LEGIT_TOOL_SOURCE)}}]
+
+    loaded, _ = load_generated_tools(tmp_path, Approvals(), enabled=True)
+    assert len(loaded) == 1
+
+    # Tamper: the same path, different bytes.
+    path.write_text(LEGIT_TOOL_SOURCE.replace('"words"', '"count"'))
+    loaded, rejected = load_generated_tools(tmp_path, Approvals(), enabled=True)
+    assert loaded == []
+    assert any("changed after approval" in r.reason for r in rejected)
+
+
+def test_loader_vets_approved_source_and_forces_safe_values(tmp_path):
+    """An approved file that would fail vetting is still rejected, and a loaded
+    tool cannot claim to be tested."""
+    from app.generated_tools import (GENERATED_SUBDIR, load_generated_tools,
+                                     source_hash)
+
+    d = tmp_path / GENERATED_SUBDIR
+    d.mkdir(parents=True)
+    evil = "import subprocess\n" + LEGIT_TOOL_SOURCE
+    (d / "evil.py").write_text(evil)
+
+    class Approvals:
+        def list_events(self, **kw):
+            return [{"kind": "tool.proposal.approved",
+                     "data": {"slug": "evil", "sha256": source_hash(evil)}}]
+
+    loaded, rejected = load_generated_tools(tmp_path, Approvals(), enabled=True)
+    assert loaded == []
+    assert any("subprocess" in r.reason for r in rejected)
+
+    # A clean tool loads, but is never marked tested.
+    (d / "good.py").write_text(LEGIT_TOOL_SOURCE)
+
+    class Approvals2:
+        def list_events(self, **kw):
+            return [{"kind": "tool.proposal.approved",
+                     "data": {"slug": "good", "sha256": source_hash(LEGIT_TOOL_SOURCE)}}]
+
+    loaded, _ = load_generated_tools(tmp_path, Approvals2(), enabled=True)
+    assert len(loaded) == 1
+    assert loaded[0].tool.tested is False
+
+
+def test_provider_catalog_matches_gateway_and_settings():
+    """The catalog must describe providers that exist, with fields that exist."""
+    from app.config import Settings
+    from app.providers_catalog import CATALOG, catalog_with_status
+    from app.gateway import ModelGateway
+
+    s = Settings()
+    fields = {p["settings_field"] for p in CATALOG}
+    assert all(hasattr(s, f) for f in fields), "catalog names a settings field that does not exist"
+
+    gateway_names = {p.name for p in ModelGateway(s).providers()} | {"openai", "gemini",
+                                                                    "cerebras", "github",
+                                                                    "groq", "mistral",
+                                                                    "openrouter", "pollinations"}
+    assert {p["name"] for p in CATALOG} <= gateway_names
+
+    marked = catalog_with_status({"groq": True})
+    groq = next(p for p in marked if p["name"] == "groq")
+    assert groq["configured"] is True
+    assert groq["signup_url"].startswith("https://")
+    assert next(p for p in marked if p["name"] == "pollinations")["configured"] is False
+
+
+def test_scout_declines_without_a_model():
+    """No provider means no proposal, not an invented one."""
+    import asyncio
+    from app.tool_scout import scout_for_tool
+
+    p = asyncio.run(scout_for_tool(None, None))
+    assert p.propose is False
+    assert p.source == "no_model"
+
+
+def test_scout_verification_treats_401_as_reachable():
+    """A page that needs a key exists; a 404 does not. The difference matters."""
+    import asyncio
+    from app.tool_scout import verify_source_url
+
+    class R:
+        def __init__(self, ok, error=""):
+            self.ok, self.error = ok, error
+
+    async def f404(url):
+        return R(False, "HTTP 404")
+
+    async def f401(url):
+        return R(False, "HTTP 401")
+
+    async def f200(url):
+        return R(True)
+
+    assert asyncio.run(verify_source_url("https://x.example", f200))[0] is True
+    assert asyncio.run(verify_source_url("https://x.example", f401))[0] is True
+    assert asyncio.run(verify_source_url("https://x.example", f404))[0] is False
+    assert asyncio.run(verify_source_url("not-a-url", f200))[0] is False
