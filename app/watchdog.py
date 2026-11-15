@@ -156,9 +156,20 @@ class Watchdog:
         self.store.db.set_setting("tool_scout_last_run", now)
 
         from .tool_scout import proposal_action_fields, scout_for_tool
+        from .tools.base import ToolContext
+        from .tools.research import ToolFetchPage
+
+        # The scout must check the URL it cites, so it gets a real fetcher; an
+        # unchecked proposal would put a dead link in the operator's queue.
+        fetch_tool = ToolFetchPage()
+        ctx = ToolContext(project_id="", task_id="", step_id="scout",
+                          data_dir=str(self.settings.data_dir), settings=self.settings)
+
+        async def fetch(url: str):
+            return await fetch_tool.execute({"url": url, "max_chars": 400}, ctx)
 
         recent = [t.get("command", "") for t in self.store.list_tasks(limit=15)]
-        proposal = await scout_for_tool(self.gateway, self._registry(), recent)
+        proposal = await scout_for_tool(self.gateway, self._registry(), recent, fetch=fetch)
         if not proposal.propose:
             self.store.emit(None, None, None, "tool_scout.no_proposal",
                             summary=f"Scout found nothing to add: {proposal.reason}",
@@ -179,7 +190,9 @@ class Watchdog:
         self.store.emit(None, None, None, "tool_scout.proposed",
                         summary=f"Proposed tool '{proposal.name}' for review",
                         data={"slug": proposal.slug, "source_url": proposal.source_url,
-                              "consequence": proposal.consequence},
+                              "consequence": proposal.consequence,
+                              "source_verified": proposal.source_verified,
+                              "source_status": proposal.source_status},
                         verification="verified")
 
     def _registry(self) -> Any:

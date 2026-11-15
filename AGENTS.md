@@ -317,3 +317,50 @@ not exist or the token has no access. The provided `GITHUB_TOKEN` belongs to
 (`content-ops-starter`, `Go`, `New-both`, `Prototype-`, `Unicontrol-`); it cannot create
 repos (`Resource not accessible by integration`). Publishing this private platform to a
 public repo is a disclosure, so it is not done without explicit approval.
+
+Re-verified later: still blocked. `GET /repos/anhsul-web/Cons` returns `404`, push returns
+`403`, repo creation returns `403`, and the `credential.helper` (the
+`OH_GIT_CREDENTIAL_ACCESS_TOKEN_GITHUB` path) returns `401 Bad credentials`. So the only
+route is a repo the operator creates and grants the token access to.
+
+## Self-improvement: proposing and loading generated tools
+
+Four files, added together, that let the agent extend its own toolset without letting a
+model write code that runs. `tool_scout.py` proposes, `tool_safety.py` vets,
+`generated_tools.py` loads, `providers_catalog.py` is the free-model list.
+
+The gate fails closed at four points, and each one is load-bearing:
+
+1. `generated_tools_enabled` is off by default, so an approved file on disk does not load.
+2. Approval is bound to `source_hash(source)` - a hash of the exact bytes. `_approved_records`
+   reads the ledger for `tool.proposal.approved` events; a file whose hash is not among them
+   is rejected as "not approved", and a file edited after approval is rejected as "changed
+   after approval". This is what makes approval meaningful rather than a one-time click.
+3. `vet_tool_source` runs an AST pass before the file is written and again at load. Both
+   matter: writing is refused so a bad tool never lands in a loadable directory, and loading
+   re-checks so a file edited on disk is caught.
+4. A loaded tool is forced to `tested=False`.
+
+`load_generated_tools(data_dir, store, enabled=...)` takes the data dir and the store as
+arguments, never globals, so it is testable with `tmp_path` and a stub store.
+
+Vetting is a denylist of escape routes, not a sandbox: `subprocess`, `socket`, `urllib`,
+`requests`, `ctypes`, `pickle`, `eval`, `exec`, `__import__`, `os.environ`, `open`,
+`getattr`, dunder-attribute chains, imports of `app.*` internals, and a class that does not
+inherit `Tool` are all refused. It stops the obvious escapes; it is not a substitute for
+running untrusted code in a separate process, and the code comments say so.
+
+The scout verifies the source URL it cites with `verify_source_url`, because a model names
+documentation paths that 404. `HTTP 401`/`403` counts as reachable (the page exists and
+needs a key); `404` does not. The proposal records `source_verified` and the UI shows the
+status, so an unverified link is visible rather than silently trusted.
+
+`scout_for_tool(gateway, registry, recent_commands, fetch=...)` takes `fetch` as an
+argument rather than importing the tool, which keeps the module importable in a test.
+
+The Settings payload carries `provider_catalog` from `catalog_with_status(configured)`.
+It lists the eight wired providers with official key URLs and live configured status. No
+rate-limit numbers are hardcoded on purpose: free tiers change, and a stale number is worse
+than no number. `configured` is computed from the settings fields, so it cannot drift from
+what the gateway actually has.
+
