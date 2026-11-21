@@ -323,6 +323,33 @@ Re-verified later: still blocked. `GET /repos/anhsul-web/Cons` returns `404`, pu
 `OH_GIT_CREDENTIAL_ACCESS_TOKEN_GITHUB` path) returns `401 Bad credentials`. So the only
 route is a repo the operator creates and grants the token access to.
 
+Diagnosed again when asked to push to a public repo: **the token is read-only.** It
+authenticates as `anhsul-web` (type `User`, so it is an App installation token, not a
+classic PAT - classic tokens report their scopes in `x-oauth-scopes`, and this one returns
+an empty value plus `allows_permissionless_access=true`). Write probes all return
+`403 Resource not accessible by integration`:
+
+| Probe | Result |
+|---|---|
+| `PUT /repos/anhsul-web/New-both/contents/.probe.txt` | 403 |
+| `PUT /repos/anhsul-web/content-ops-starter/contents/.probe.txt` | 403 |
+| `POST /user/repos` (create) | 403 |
+| `POST /gists` | 403 |
+| `git push` over HTTPS, token in URL | `403 Permission to anhsul-web/New-both.git denied to anhsul-web` |
+| `git push` via `credential.helper` | same 403 |
+
+So the API can read but not write, and the git transport is refused outright. A repo being
+*listed* with `permissions.push: true` in `/user/repos` does not mean the token can push to
+it - that field describes the authenticated user, not the token's granted scopes. The
+failure reads as a repo-permission problem and is actually a token-scope problem; that
+misreading cost a round trip, so check write with a real `PUT` probe before blaming the repo.
+
+There is no SSH key in the environment and `gh` reports the same token, so there is no
+alternative auth path. Pushing needs either a token with `Contents: write` on the target
+repo, or the operator running one `git push` themselves (a verified bundle can be made with
+`git bundle create <file> --all`).
+
+
 ## Self-improvement: proposing and loading generated tools
 
 Four files, added together, that let the agent extend its own toolset without letting a
