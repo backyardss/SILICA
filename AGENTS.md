@@ -12,12 +12,19 @@ verified platform limits, and `README.md` for the operator manual.
 ## Run and test
 
 ```bash
-cp .env.example .env    # then set OPERATOR_TOKEN
-./run.sh                # serves API + PWA on $PORT (default 8000)
+cp .env.example .env                 # then set OPERATOR_TOKEN
+python3 -m pip install -r requirements-dev.txt   # app deps + pytest
 
-python3 tests/test_unit.py                    # 18 deterministic tests, no network
+./serve.sh                           # supervised: reinstalls deps, restarts on crash
+./run.sh                             # single-shot start, no supervision (containers/CI)
+
+python3 tests/test_unit.py           # 21 deterministic tests, no network
+python3 -m pytest tests/ -q          # full suite: 132 tests, ~40s
 OPERATOR_TOKEN=<token> python3 tests/acceptance.py http://localhost:8000   # A-J
 ```
+
+`pytest` and `pytest-asyncio` are in `requirements-dev.txt`, not `requirements.txt`,
+so the deployed image stays lean. Install the dev file before running tests.
 
 Use `python3 -u` for the acceptance script: it prints progress and output is
 otherwise block-buffered when redirected to a file.
@@ -251,6 +258,16 @@ is not echoed back as history.
 dependencies, restarts uvicorn on exit with capped exponential backoff, and holds
 a per-port lock at `${TMPDIR:-/tmp}/ai-operator-<port>.lock`.
 
+`run.sh` is the single-shot alternative: it starts the server once with no
+supervision, for containers, CI and systemd where the platform owns restarts.
+Neither script is wrong; do not edit one to match the other.
+
+**Do not start uvicorn by hand.** Running `python3 -m uvicorn app.main:app` directly
+skips the dependency check and the restart loop, so a container reset leaves the app
+dead at a 502 with nothing to bring it back. This is the most common self-inflicted
+outage: if the app is down, check `pgrep -af "serve.sh|uvicorn app.main"` before
+changing any code.
+
 Two supervisors on one port fight over it and leave orphaned uvicorn processes.
 The lock prevents a second start: `./serve.sh` prints
 `another supervisor (pid N) already owns port P` and exits 0. A stale lock
@@ -263,6 +280,20 @@ supervisor and wiped pip packages. Start it again with:
     (set -a; . ./.env; set +a; nohup ./serve.sh > /tmp/operator.log 2>&1 &)
 
 Then check `pgrep -af "serve.sh|uvicorn app.main"` shows exactly one of each.
+
+### Verified crash recovery (2026-11-21)
+
+Killing uvicorn with `SIGKILL` mid-task does not lose the task. Observed end to end:
+
+1. `serve.sh` restarted the server within 3s.
+2. The dead worker's lease stayed held until `lease_expires`, so the task sat
+   `running` with no progress for ~10 minutes. This is expected, not a hang.
+3. `orchestrator._claim_next` treats an expired lease as claimable, the new worker
+   took the task, and it resumed at the next pending step.
+4. The task reached `completed` with 6/6 steps and the ledger recorded the resume.
+
+So the bound on recovery is `lease_seconds` (default 600), not the crash itself.
+`lease_expires` in the future plus a stale `lease_owner` means "wait", not "stuck".
 
 ## Service worker caching
 
