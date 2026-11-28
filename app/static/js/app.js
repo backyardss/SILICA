@@ -80,8 +80,21 @@ async function renderCredentials(root, projectId) {
         account-wide one.</p>
       <p class="small muted">Free tiers are marked. Nothing here costs money unless you
         choose a paid key yourself.</p>
+      ${data.missing_required && data.missing_required.length
+        ? `<p class="small"><span class="chip warn">needs attention</span>
+             Required but not set: ${data.missing_required.map(esc).join(", ")}</p>`
+        : ""}
     </div>
-    ${groupHtml}`;
+    ${groupHtml}
+    ${slotFormHtml()}`;
+
+  const newSlotForm = $("#slot-form", root);
+  if (newSlotForm) {
+    // Expanded only when nothing custom exists yet; otherwise it stays folded so
+    // an existing slot list is not pushed off-screen.
+    const hasCustom = data.groups.some((g) => g.items.some((it) => it.custom));
+    newSlotForm.open = !hasCustom;
+  }
 
   $$("[data-cred-save]", root).forEach((btn) => btn.onclick = async () => {
     const key = btn.dataset.credSave;
@@ -109,6 +122,44 @@ async function renderCredentials(root, projectId) {
       await renderCredentials(root, projectId);
     } catch (e) { toast(`Could not remove: ${e.message}`, "err"); }
   });
+
+  const createBtn = $("#slot-create", root);
+  if (createBtn) createBtn.onclick = async () => {
+    const val = (id) => ($(`#${id}`, root)?.value || "").trim();
+    const body = {
+      key: val("slot-key"),
+      label: val("slot-label"),
+      help: val("slot-help"),
+      url: val("slot-url"),
+      group: val("slot-group") || "Custom",
+      scope: $("#slot-scope", root)?.value || "project",
+      secret: !!$("#slot-secret", root)?.checked,
+      placeholder: val("slot-placeholder"),
+      required: !!$("#slot-required", root)?.checked,
+    };
+    if (!body.key || !body.label) {
+      toast("A key and a label are required.", "warn");
+      return;
+    }
+    createBtn.disabled = true;
+    try {
+      await API.createCredentialSlot(body);
+      toast(`Slot ${body.key} created.`, "ok");
+      await renderCredentials(root, projectId);
+    } catch (e) {
+      toast(`Could not create slot: ${e.message}`, "err");
+    } finally { createBtn.disabled = false; }
+  };
+
+  $$("[data-slot-del]", root).forEach((btn) => btn.onclick = async () => {
+    const key = btn.dataset.slotDel;
+    if (!confirm(`Delete the ${key} slot? Any value stored for it is removed too.`)) return;
+    try {
+      await API.deleteCredentialSlot(key);
+      toast(`Slot ${key} deleted.`, "ok");
+      await renderCredentials(root, projectId);
+    } catch (e) { toast(`Could not delete slot: ${e.message}`, "err"); }
+  });
 }
 
 function credRow(it, projectId) {
@@ -120,24 +171,88 @@ function credRow(it, projectId) {
   const clearable = it.set && ((projectId && it.source === "project") ||
                                (!projectId && it.source === "global"));
   const free = it.free ? `<span class="chip">free tier</span>` : `<span class="chip warn">paid</span>`;
+  const kind = it.secret
+    ? `<span class="chip">secret</span>`
+    : `<span class="chip">plain text</span>`;
+  const custom = it.custom
+    ? `<span class="chip ok">custom</span>`
+    : "";
+  const req = it.required ? `<span class="chip warn">required</span>` : "";
+  const getIt = it.url
+    ? `<a class="small" href="${esc(it.url)}" target="_blank" rel="noopener noreferrer">Get one here ↗</a>`
+    : "";
+  // Plain-text keys keep their value visible: masking a model name or a port
+  // number only makes the screen harder to read without protecting anything.
+  const inputType = it.secret ? "password" : "text";
   return `
     <div class="cred-row" data-key="${esc(it.key)}">
       <div class="row gap wrap">
         <span class="grow"><strong>${esc(it.label)}</strong>
           <span class="muted small">· ${esc(it.key)}</span></span>
-        ${free} ${state}
+        ${custom}${req}${kind}${free} ${state}
       </div>
-      <div class="small muted">${esc(it.help)}
-        ${it.hint ? ` · current: ${esc(it.hint)}` : ""}
-        ${it.unlocks && it.unlocks.length ? ` · enables: ${it.unlocks.map(esc).join(", ")}` : ""}</div>
+      <div class="small muted">${esc(it.help)}</div>
+      <div class="small muted">
+        ${getIt}
+        ${it.hint ? ` · current: <code>${esc(it.hint)}</code>` : ""}
+        ${it.unlocks && it.unlocks.length ? ` · enables: ${it.unlocks.map(esc).join(", ")}` : ""}
+      </div>
       <div class="row gap wrap">
-        <input id="cred-input-${esc(it.key)}" type="password" autocomplete="off"
-          placeholder="Paste value to set" class="grow">
+        <input id="cred-input-${esc(it.key)}" type="${inputType}" autocomplete="off"
+          placeholder="${esc(it.placeholder || (it.secret ? "Paste value to set" : "Enter value"))}"
+          class="grow">
         <button class="btn tiny primary" data-cred-save="${esc(it.key)}">Save</button>
         ${clearable ? `<button class="btn tiny" data-cred-clear="${esc(it.key)}"
           data-cred-scope="${esc(it.source)}">Remove</button>` : ""}
+        ${it.custom ? `<button class="btn tiny" data-slot-del="${esc(it.key)}"
+          data-slot-scope="${esc(it.scope)}"
+          title="Delete this slot and any value stored for it">Delete slot</button>` : ""}
       </div>
     </div>`;
+}
+
+/* The form that declares a new slot. It asks for the same descriptive fields the
+ * built-in catalog carries, so an operator-defined slot is not a bare text box. */
+function slotFormHtml() {
+  return `
+  <details class="card" id="slot-form">
+    <summary><strong>Add a credential slot</strong>
+      <span class="small muted">— for a service this list does not cover</span></summary>
+    <p class="small muted">Declare the slot once here and it appears in Settings
+      above with the same description, link and masking as the built-in ones.
+      Use this for a niche API, a second mailbox, or any key the agent asks you
+      for that is not already listed.</p>
+    <div class="grid2">
+      <label>Key <span class="muted small">(A-Z, 0-9, underscore)</span>
+        <input id="slot-key" placeholder="SHOPIFY_ADMIN_TOKEN" autocomplete="off"></label>
+      <label>Label
+        <input id="slot-label" placeholder="Shopify admin token" autocomplete="off"></label>
+      <label>Group <span class="muted small">(heading in Settings)</span>
+        <input id="slot-group" placeholder="Custom" value="Custom" autocomplete="off"></label>
+      <label>Scope
+        <select id="slot-scope">
+          <option value="project">Per project — a different value per project</option>
+          <option value="global">Account-wide — one value for everything</option>
+        </select></label>
+    </div>
+    <label>What it is for
+      <input id="slot-help" placeholder="Pushes products to the Shopify store."
+        autocomplete="off"></label>
+    <label>Where to get it <span class="muted small">(optional link)</span>
+      <input id="slot-url" placeholder="https://admin.shopify.com/settings/apps"
+        autocomplete="off"></label>
+    <label>Example value <span class="muted small">(placeholder hint)</span>
+      <input id="slot-placeholder" placeholder="shpat_…" autocomplete="off"></label>
+    <div class="row gap wrap">
+      <label class="row gap"><input type="checkbox" id="slot-secret" checked>
+        <span>This value is a secret (mask it)</span></label>
+      <label class="row gap"><input type="checkbox" id="slot-required">
+        <span>Required — flag it when unset</span></label>
+    </div>
+    <div class="row gap">
+      <button class="btn primary" id="slot-create">Create slot</button>
+    </div>
+  </details>`;
 }
 
 /* ---------------- boot ---------------- */

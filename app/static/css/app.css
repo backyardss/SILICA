@@ -111,6 +111,20 @@ input[type="checkbox"] { width: auto; }
 .cred-row { border-top: 1px solid var(--line); padding: 10px 0; display: grid; gap: 6px; }
 .cred-row input { width: 100%; }
 .chip.warn { background: #4a2b12; color: #ffcf99; }
+.chip.ok { background: #12331f; color: #8ee0a8; }
+
+/* Two-column field layout for the credential-slot form. Collapses to one column
+   on a phone, where two 50% inputs would be unusable. */
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+@media (max-width: 560px) { .grid2 { grid-template-columns: 1fr; } }
+#slot-form label { display: block; margin-top: 8px; }
+#slot-form label.row { display: flex; align-items: center; }
+#slot-form input[type="text"], #slot-form input[type="password"],
+#slot-form input:not([type]), #slot-form select {
+  width: 100%; margin-top: 4px; background: var(--panel-2); color: var(--text);
+  border: 1px solid var(--line); border-radius: 8px; padding: 9px 10px;
+  font: inherit; font-size: 0.9rem; }
+#slot-form input[type="checkbox"] { width: 18px; height: 18px; margin: 0; }
 
 .preview { background: #0a0f1e; border: 1px solid var(--line); border-radius: 10px;
   padding: 10px; overflow-x: auto; font-size: 0.78rem; white-space: pre-wrap; word-break: break-word; }

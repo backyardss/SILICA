@@ -15,6 +15,8 @@ import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
 import android.webkit.DownloadListener;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
@@ -37,10 +39,12 @@ public class MainActivity extends Activity {
 
     private static final String PREFS = "operator";
     private static final String KEY_SERVER = "server_url";
+    private static final int REQ_FILE = 1001;
 
     private WebView web;
     private LinearLayout errorPanel;
     private String serverUrl;
+    private ValueCallback<Uri[]> fileCallback;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -133,6 +137,32 @@ public class MainActivity extends Activity {
         CookieManager.getInstance().setAcceptCookie(true);
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, true);
 
+        // Backup restore needs a file picker: the export/import screen uses a file
+        // input, and without this a WebView silently does nothing when you tap it.
+        web.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onShowFileChooser(WebView view,
+                                             ValueCallback<Uri[]> callback,
+                                             FileChooserParams params) {
+                if (fileCallback != null) fileCallback.onReceiveValue(null);
+                fileCallback = callback;
+                Intent pick;
+                try {
+                    pick = params.createIntent();
+                } catch (Exception e) {
+                    pick = new Intent(Intent.ACTION_GET_CONTENT);
+                    pick.setType("*/*");
+                }
+                try {
+                    startActivityForResult(pick, REQ_FILE);
+                    return true;
+                } catch (Exception e) {
+                    fileCallback = null;
+                    return false;
+                }
+            }
+        });
+
         web.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
@@ -214,6 +244,31 @@ public class MainActivity extends Activity {
             errorPanel.setVisibility(View.VISIBLE);
             web.setVisibility(View.GONE);
         }
+    }
+
+    /** Returns the file the user picked for a backup import back to the page. */
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == REQ_FILE) {
+            Uri[] result = null;
+            if (resultCode == RESULT_OK && data != null) {
+                if (data.getData() != null) {
+                    result = new Uri[]{data.getData()};
+                } else if (data.getClipData() != null) {
+                    int n = data.getClipData().getItemCount();
+                    result = new Uri[n];
+                    for (int i = 0; i < n; i++) {
+                        result[i] = data.getClipData().getItemAt(i).getUri();
+                    }
+                }
+            }
+            if (fileCallback != null) {
+                fileCallback.onReceiveValue(result);
+                fileCallback = null;
+            }
+            return;
+        }
+        super.onActivityResult(requestCode, resultCode, data);
     }
 
     /** Back navigates the app's own history before leaving the activity. */

@@ -2814,3 +2814,109 @@ def test_scout_verification_treats_401_as_reachable():
     assert asyncio.run(verify_source_url("https://x.example", f401))[0] is True
     assert asyncio.run(verify_source_url("https://x.example", f404))[0] is False
     assert asyncio.run(verify_source_url("not-a-url", f200))[0] is False
+
+
+# ---------------- operator-defined credential slots ----------------
+from app.credentials import CredentialStore, validate_key, validate_value  # noqa: E402
+from app.tools.connectors import ToolRequestCredential                     # noqa: E402
+
+
+def test_slot_key_is_normalised_and_validated():
+    assert validate_key(" shopify admin token ") == "SHOPIFY_ADMIN_TOKEN"
+    for bad in ["", "1BAD", "has-dash", "a", "has space!", "X" * 60]:
+        try:
+            validate_key(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"{bad!r} should have been rejected")
+
+
+def test_slot_appears_in_catalog_with_metadata_and_can_be_removed():
+    _s, store, _reg, _gw = _fresh()
+    creds = CredentialStore(store.db)
+    before = len(creds.every_item())
+    slot = creds.add_slot(key="shopify_admin_token", label="Shopify token",
+                          help_text="Pushes products.", url="https://example.test",
+                          group="E-commerce", scope="project", secret=True,
+                          placeholder="shpat_…", required=True)
+    assert slot["key"] == "SHOPIFY_ADMIN_TOKEN"
+
+    items = {i["key"]: i for i in creds.every_item()}
+    assert len(items) == before + 1
+    it = items["SHOPIFY_ADMIN_TOKEN"]
+    assert it["custom"] is True and it["required"] is True
+    assert it["url"] == "https://example.test"
+    assert it["secret"] is True
+
+    # A required slot that is unset is reported so Settings can flag it.
+    assert creds.status("")["SHOPIFY_ADMIN_TOKEN"]["set"] is False
+
+    # Setting the value stores it encrypted and reports only a mask.
+    creds.set("", "SHOPIFY_ADMIN_TOKEN", "shpat_secret_value_1234")
+    st = creds.status("")
+    assert st["SHOPIFY_ADMIN_TOKEN"]["set"] is True
+    assert "shpat_secret" not in st["SHOPIFY_ADMIN_TOKEN"]["hint"]
+    raw = store.db.one("SELECT value_enc FROM credentials WHERE key=?",
+                       ("SHOPIFY_ADMIN_TOKEN",))["value_enc"]
+    assert "shpat_secret" not in raw
+
+    # Removing the slot removes the stored value too: no orphaned secrets.
+    assert creds.remove_slot("SHOPIFY_ADMIN_TOKEN") is True
+    assert store.db.one("SELECT 1 FROM credentials WHERE key=?",
+                        ("SHOPIFY_ADMIN_TOKEN",)) is None
+    assert "SHOPIFY_ADMIN_TOKEN" not in {i["key"] for i in creds.every_item()}
+
+
+def test_slot_rejects_builtin_collision_and_duplicate():
+    _s, store, _reg, _gw = _fresh()
+    creds = CredentialStore(store.db)
+    args = dict(key="GROQ_API_KEY", label="x", help_text="", url="",
+                group="Custom", scope="global", secret=True, placeholder="",
+                required=False)
+    try:
+        creds.add_slot(**args)
+    except ValueError as exc:
+        assert "built-in" in str(exc)
+    else:
+        raise AssertionError("a built-in key must not be re-declarable")
+
+    ok = dict(args, key="MY_TOKEN")
+    creds.add_slot(**ok)
+    try:
+        creds.add_slot(**ok)
+    except ValueError as exc:
+        assert "already" in str(exc)
+    else:
+        raise AssertionError("a duplicate slot must be rejected")
+
+
+def test_value_shape_checks_are_advisory_only_for_known_shapes():
+    assert validate_value("SMTP_PORT", "587") is None
+    assert validate_value("SMTP_PORT", "not-a-port") is not None
+    assert validate_value("GITHUB_TOKEN", "ghp_" + "a" * 30) is None
+    assert validate_value("GITHUB_TOKEN", "nonsense") is not None
+    # An unlisted provider is never rejected: only shape is checked.
+    assert validate_value("SOME_CUSTOM_KEY", "anything at all") is None
+
+
+def test_request_credential_tool_declares_slot_and_queues_one_action():
+    _s, store, _reg, _gw = _fresh()
+    creds = CredentialStore(store.db)
+    proj = store.create_project(name="P", objective="O") if hasattr(
+        store, "create_project") else None
+    pid = proj["id"] if isinstance(proj, dict) else store.list_projects()[0]["id"]
+    ctx = ToolContext(pid, "", "", ".", None, store=store, credentials=creds)
+    tool = ToolRequestCredential()
+
+    args = {"key": "quickbooks_realm_id", "label": "QuickBooks realm ID",
+            "purpose": "Reads the books.", "url": "https://developer.intuit.com"}
+    r = asyncio.run(tool.run(args, ctx))
+    assert r.ok, r.error
+    assert "QUICKBOOKS_REALM_ID" in {i["key"] for i in creds.every_item()}
+
+    actions = store.list_human_actions(pid)
+    assert sum("QuickBooks" in a["title"] for a in actions) == 1
+    # Asking again must not queue a duplicate human action.
+    asyncio.run(tool.run(args, ctx))
+    actions = store.list_human_actions(pid)
+    assert sum("QuickBooks" in a["title"] for a in actions) == 1

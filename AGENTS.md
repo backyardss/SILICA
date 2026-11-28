@@ -326,6 +326,35 @@ host-injected variable still works when nothing was set in the app.
   (account-wide). `renderCredentials(root, projectId)` drives both; `projectId` null
   means the account-wide page.
 
+### Operator-defined slots
+
+The fixed catalog cannot cover a service it has never heard of, so the same store also
+accepts slots the operator or the agent declares at runtime. A slot is not a bare key box:
+it carries the descriptive fields the built-in entries have, so Settings renders both the
+same way.
+
+- Table `credential_slots` (`key, label, help, url, grp, scope, secret, placeholder,
+  required, created_at`). Keys are normalised to `UPPER_SNAKE` by `validate_key` and must
+  not collide with the built-in catalog; a collision or a malformed key is a `400`.
+- `CredentialStore.every_item()` merges `CATALOG` and the slot table into one list, so
+  `status()`, `for_project()` and the API payload all see both. A slot is therefore usable
+  by `ctx.credential(name)` the moment it exists — no code change needed.
+- `secret` decides masking. Config-like keys (`SMTP_PORT`, `OPENAI_MODEL`) render as plain
+  text, because masking a port number protects nothing and makes the screen unreadable.
+- `required=True` surfaces in the payload as `missing_required`, which Settings shows as a
+  "needs attention" line rather than failing anything silently.
+- Deleting a slot deletes its stored values in **both** scopes. Leaving the ciphertext
+  behind would be an orphaned secret with no UI to clear it.
+- API: `GET|POST /api/credential-slots`, `DELETE /api/credential-slots/{key}`. A built-in
+  key is refused on delete with `400`; the catalog is code, not data.
+- The agent declares slots through the `request_credential` tool, which adds the slot
+  under group `Requested by the agent` and queues one human action. Asking twice is a
+  no-op (the store raises "already exists" and the tool tolerates it), and the human-action
+  queue de-duplicates by title, so repeated requests do not pile up.
+- `validate_value` applies optional shape checks (`ghp_…` for GitHub, `act_\d+` for a Meta
+  ad account, digits for a port). It only checks shape, never reaches the network, and an
+  unlisted provider is always accepted — the app cannot know every key format.
+
 ## Frontend: one global scope across three scripts
 
 `db.js`, `api.js` and `app.js` are classic scripts sharing a single global scope. A

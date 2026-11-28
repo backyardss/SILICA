@@ -32,9 +32,20 @@ tools directly, which keeps the whole thing to one readable file.
 - Sends report downloads to Android's download manager, so files land in your Downloads folder.
 - Opens outside links in your normal browser rather than trapping them in the app.
 - Uses the back button to walk the app's own history first.
+- **Restores backups.** A `WebView` ignores a file input unless the app registers a
+  file chooser, so Settings → Import backup would silently do nothing. The app now
+  handles the picker itself and hands the chosen file back to the page (v1.1).
 
 It holds **no credentials and no business logic**. All the work happens on the
-server, so this file stays small and easy to audit.
+server, so this file stays small and easy to audit. Credentials are entered in
+Settings and stored encrypted on the server; the APK never sees them.
+
+## Version history
+
+| versionCode | Version | Change |
+|---|---|---|
+| 1 | 1.0 | First build: shell, server setting, downloads, offline screen |
+| 2 | 1.1 | File chooser so Settings → Import backup works on the phone |
 
 ## Building it yourself
 
@@ -54,19 +65,15 @@ python3 -c "import zipfile;zipfile.ZipFile('/tmp/tools.zip').extractall('/opt/an
 mv /opt/android-sdk/tmp/cmdline-tools /opt/android-sdk/cmdline-tools/latest
 export ANDROID_HOME=/opt/android-sdk
 yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses
-$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-34" "build-tools;35.0.0"
+$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-34" "build-tools;34.0.0"
 
 # Build
 ./android/build_apk.sh
 # -> dist/business-operator.apk
 ```
 
-### Why build-tools 35, not 34
-
-`d8` in build-tools 34.0.0 (R8 8.2.2) crashes with an internal
-`NullPointerException` on the compiled `WebViewClient` subclass. Build-tools
-35.0.0 dexes the same classes correctly. The build script picks the newest
-build-tools it finds, so 35 is used automatically once installed.
+The build script picks the newest `build-tools` it finds, so any version from 34
+upwards works. `android/keystore.jks` is generated on first run if it is missing.
 
 ## Signing
 

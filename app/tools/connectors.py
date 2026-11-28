@@ -415,6 +415,75 @@ class ToolWordpressPublish(Tool):
             verified=True)
 
 
+class ToolRequestCredential(Tool):
+    name = "request_credential"
+    description = ("Declare a credential the current workflow needs but that is not in the "
+                   "built-in catalog, so the operator can fill it in from Settings instead of "
+                   "being asked in prose. Adds a described slot (label, purpose, where to get "
+                   "it) and queues one human action. Does not store a value: only the operator "
+                   "can do that. Use this when a tool you need requires a key the app has no "
+                   "slot for.")
+    input_schema = {
+        "type": "object",
+        "required": ["key", "label"],
+        "properties": {
+            "key": {"type": "string",
+                    "description": "UPPER_SNAKE env-style name, e.g. SHOPIFY_ADMIN_TOKEN"},
+            "label": {"type": "string", "description": "Human name for Settings"},
+            "purpose": {"type": "string",
+                        "description": "One sentence on what it lets the agent do"},
+            "url": {"type": "string", "description": "Where the operator creates it"},
+            "scope": {"type": "string", "description": "'project' or 'global'"},
+            "secret": {"type": "boolean", "description": "Mask the value (default true)"},
+            "placeholder": {"type": "string", "description": "Example value shape"},
+        },
+    }
+    timeout = 15
+    environment = "backend"
+    tested = True
+
+    async def run(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        if ctx.credentials is None:
+            return ToolResult(ok=False, error="credential store unavailable",
+                              summary="request_credential: no store")
+        key = str(args.get("key", "")).strip()
+        label = str(args.get("label", "")).strip()
+        purpose = str(args.get("purpose", "")).strip()
+        url = str(args.get("url", "")).strip()
+        try:
+            slot = ctx.credentials.add_slot(
+                key=key, label=label, help_text=purpose, url=url,
+                group="Requested by the agent",
+                scope=str(args.get("scope", "project")),
+                secret=bool(args.get("secret", True)),
+                placeholder=str(args.get("placeholder", "")), required=True)
+            key = slot["key"]
+        except ValueError as exc:
+            # An existing slot is a no-op rather than an error: the agent asking
+            # twice for the same key should not fail the step.
+            if "already" not in str(exc):
+                return ToolResult(ok=False, error=str(exc),
+                                  summary=f"request_credential: {exc}")
+            key = key.strip().upper()
+        # The value can only be provided by the operator, so the step always ends
+        # with a human action rather than pretending it is satisfied.
+        if ctx.store is not None:
+            ctx.store.add_human_action(
+                project_id=ctx.project_id, task_id=ctx.task_id,
+                title=f"Provide {label or key}",
+                description=purpose or f"The agent needs {key} to continue.",
+                why="Only you can create this credential. The agent cannot sign up "
+                    "to a service on your behalf.",
+                next_step=(f"Open Settings, find {key} under 'Requested by the agent', "
+                           f"paste the value and save."),
+                link=url, est_cost="", risk="Low: storing a key does not spend money.")
+        return ToolResult(
+            ok=True,
+            output={"key": key, "slot_created": True, "awaiting": "operator"},
+            summary=f"request_credential: queued a slot for {key}",
+            verified=True)
+
+
 class ToolConnectorStatus(Tool):
     name = "connector_status"
     description = ("Report which external services are connected, which credential each one "

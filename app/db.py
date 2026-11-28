@@ -182,6 +182,19 @@ CREATE TABLE IF NOT EXISTS credentials (
     updated_at REAL NOT NULL,
     PRIMARY KEY (project_id, key)
 );
+
+CREATE TABLE IF NOT EXISTS credential_slots (
+    key TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    help TEXT NOT NULL DEFAULT '',
+    url TEXT NOT NULL DEFAULT '',
+    grp TEXT NOT NULL DEFAULT 'Custom',
+    scope TEXT NOT NULL DEFAULT 'project',
+    secret INTEGER NOT NULL DEFAULT 1,
+    placeholder TEXT NOT NULL DEFAULT '',
+    required INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL
+);
 """
 
 
@@ -255,6 +268,22 @@ class Database:
                 "ALTER TABLE steps ADD COLUMN approval_preview TEXT NOT NULL DEFAULT ''")
         if "approved_at" not in cols:
             self._conn.execute("ALTER TABLE steps ADD COLUMN approved_at REAL")
+        # Operator-defined credential slots. The built-in CATALOG covers the
+        # services the tools already read; this table lets the operator declare
+        # their own (a niche API, a second mail account) and have it described in
+        # Settings the same way, rather than only being able to edit known keys.
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS credential_slots ("
+            " key TEXT PRIMARY KEY,"
+            " label TEXT NOT NULL,"
+            " help TEXT NOT NULL DEFAULT '',"
+            " url TEXT NOT NULL DEFAULT '',"
+            " grp TEXT NOT NULL DEFAULT 'Custom',"
+            " scope TEXT NOT NULL DEFAULT 'project',"
+            " secret INTEGER NOT NULL DEFAULT 1,"
+            " placeholder TEXT NOT NULL DEFAULT '',"
+            " required INTEGER NOT NULL DEFAULT 0,"
+            " created_at REAL NOT NULL)")
 
     # -- low level ---------------------------------------------------------
     @contextmanager

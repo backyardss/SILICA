@@ -82,6 +82,11 @@ const api = {
   deleteCredential: (key, scope, projectId) =>
     request(`/api/credentials/${encodeURIComponent(key)}?scope=${scope}`,
       { method: "DELETE", headers: projectId ? { "X-Project-Id": projectId } : {} }),
+  credentialSlots: () => request("/api/credential-slots"),
+  createCredentialSlot: (body) =>
+    request("/api/credential-slots", { method: "POST", body }),
+  deleteCredentialSlot: (key) =>
+    request(`/api/credential-slots/${encodeURIComponent(key)}`, { method: "DELETE" }),
   tools: () => request("/api/tools"),
   connectors: () => request("/api/connectors"),
   selfImprovement: () => request("/api/self-improvement"),

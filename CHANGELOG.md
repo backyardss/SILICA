@@ -6,6 +6,47 @@ find the code without re-reading the whole tree.
 
 Format: `## YYYY-MM-DD` then bullets. Append to the top; never rewrite past entries.
 
+## 2026-11-28
+
+- **Credential slots: the operator can now add their own.** Settings previously
+  only offered the 29 keys in `CATALOG`, so any service not already known had no
+  place to put a key. Added table `credential_slots`, `CredentialStore.add_slot`
+  / `remove_slot` / `every_item`, and `GET|POST /api/credential-slots`,
+  `DELETE /api/credential-slots/{key}`. A slot carries label, purpose, provider
+  URL, group, scope, masking and a "required" flag — the same fields a built-in
+  entry has — so Settings renders both identically instead of showing a bare box.
+- **The agent can declare slots it needs.** New tool `request_credential`
+  (`app/tools/connectors.py`) adds a slot under `Requested by the agent` and
+  queues exactly one human action. It never stores a value: only the operator can
+  do that, and the tool says so rather than pretending the gap is filled.
+- **Key and value validation.** `validate_key` normalises to `UPPER_SNAKE` and
+  rejects collisions with built-ins and malformed keys; `validate_value` applies
+  optional shape checks (`ghp_…`, `act_\d+`, numeric port). Unlisted providers are
+  always accepted — only shape is checked, nothing ever reaches the network.
+- **Deleting a slot deletes its secrets** in both scopes, so no ciphertext is left
+  with no UI to clear it.
+- **Settings now shows where to get each key.** Built-in entries gained `url` and
+  `placeholder` (`CATALOG_URLS`, `CATALOG_PLACEHOLDERS`), rendered as a "Get one
+  here" link and a realistic example (`gsk_…`, `AIza…`). Config keys such as
+  `SMTP_PORT` and `OPENAI_MODEL` render as plain text instead of being masked.
+- **Required-but-unset keys are surfaced** as `missing_required` in the payload and
+  a "needs attention" line in Settings.
+- **APK rebuilt at v1.1 (versionCode 2).** The previous `dist/business-operator.apk`
+  predated the credentials work. Verified it is a different binary from the
+  committed one (new sha256, `onShowFileChooser` present, absent in the old build),
+  signed with APK Signature Scheme v2+v3, zipalign-clean, and 8 valid zip entries.
+- **Backup restore now works in the APK.** A `WebView` silently ignores a file input
+  unless the app registers a file chooser, so Settings → Import backup did nothing
+  on the phone. `MainActivity` now handles `onShowFileChooser`/`onActivityResult`
+  and returns the picked URI to the page.
+- **Android README corrected.** It claimed build-tools 35 was required because `d8`
+  in 34 crashes. That is no longer true — this build dexed the same sources with
+  34.0.0. Documented the real requirement (34+) instead of leaving a stale claim.
+- **Tests: 137 passing** (was 132). Five new cases cover key normalisation, slot
+  merge into the catalog, encrypted storage with a masked hint, orphaned-secret
+  removal, built-in/duplicate rejection, shape checks, and the tool queueing one
+  action per request.
+
 ## 2026-11-21
 
 - **Health audit, end to end.** Submitted a live task through `POST /api/commands`

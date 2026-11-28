@@ -24,13 +24,15 @@ from .auth import (SESSION_COOKIE, check_operator_token, issue_session,
                    require_session, session_payload)
 from .autonomy import level_summary
 from .config import Settings, get_settings
-from .credentials import CATALOG, CATALOG_BY_KEY, CredentialStore
+from .credentials import (CATALOG, CATALOG_BY_KEY, CredentialStore,
+                          validate_value)
 from .providers_catalog import catalog_with_status
 from .db import Database
 from .gateway import ModelError, ModelGateway
 from .generated_tools import load_generated_tools
 from .orchestrator import Orchestrator
-from .schemas import (CommandCreate, CredentialUpdate, HumanActionUpdate,
+from .schemas import (CommandCreate, CredentialSlotCreate, CredentialUpdate,
+                      HumanActionUpdate,
                       LoginRequest, ModelProbe,
                       PaymentChange, PaymentSetup, ProjectCreate, ProjectUpdate,
                       SecretUpdate, SettingsUpdate, SyncAck, SyncPush, TaskAction)
@@ -614,9 +616,9 @@ def _cred_payload(store: CredentialStore, project_id: str) -> dict[str, Any]:
     """The catalog plus this scope's status. Never includes a secret value."""
     status = store.status(project_id)
     groups: dict[str, list[dict[str, Any]]] = {}
-    for item in CATALOG:
+    for item in store.every_item():
         key = item["key"]
-        st = status[key]
+        st = status.get(key, {"set": False, "source": "none", "hint": ""})
         entry = {
             "key": key,
             "label": item["label"],
@@ -624,14 +626,22 @@ def _cred_payload(store: CredentialStore, project_id: str) -> dict[str, Any]:
             "free": item["free"],
             "help": item["help"],
             "unlocks": item["unlocks"],
+            "url": item.get("url", ""),
+            "placeholder": item.get("placeholder", ""),
+            "secret": item.get("secret", True),
+            "custom": item.get("custom", False),
+            "required": item.get("required", False),
             "set": st["set"],
             "source": st["source"],
             "hint": st["hint"],
             "here": st["source"] == ("project" if project_id else "global"),
         }
         groups.setdefault(item["group"], []).append(entry)
+    missing = [i["key"] for i in store.every_item()
+               if i.get("required") and not status.get(i["key"], {}).get("set")]
     return {"project_id": project_id,
-            "groups": [{"group": g, "items": items} for g, items in groups.items()]}
+            "groups": [{"group": g, "items": items} for g, items in groups.items()],
+            "missing_required": missing}
 
 
 @app.get("/api/credentials")
@@ -660,9 +670,15 @@ async def set_credential(body: CredentialUpdate, request: Request,
     A project-scoped credential overrides the account-wide one for that project
     only, so two projects can hold different email accounts or publishing tokens.
     """
-    if body.key not in CATALOG_BY_KEY:
+    store: CredentialStore = request.app.state.credentials
+    known = {i["key"]: i for i in store.every_item()}
+    if body.key not in known:
         raise HTTPException(status_code=400, detail=f"unknown credential: {body.key}")
-    scope_required = CATALOG_BY_KEY[body.key]["scope"]
+    if body.value:
+        problem = validate_value(body.key, body.value)
+        if problem:
+            raise HTTPException(status_code=400, detail=problem)
+    scope_required = known[body.key]["scope"]
     project_id = ""
     if body.scope == "project":
         if scope_required == "global":
@@ -703,7 +719,8 @@ async def set_credential(body: CredentialUpdate, request: Request,
 async def delete_credential(key: str, request: Request, scope: str = "global",
                             _: str = Depends(require_session)):
     """Remove a credential from one scope."""
-    if key not in CATALOG_BY_KEY:
+    store: CredentialStore = request.app.state.credentials
+    if key not in {i["key"] for i in store.every_item()}:
         raise HTTPException(status_code=400, detail=f"unknown credential: {key}")
     project_id = ""
     if scope == "project":
@@ -714,6 +731,49 @@ async def delete_credential(key: str, request: Request, scope: str = "global",
     store.delete(project_id, key)
     return {"ok": True, "key": key, "scope": scope,
             "status": _cred_payload(store, project_id)}
+
+
+# ==================== operator-defined credential slots ====================
+# The built-in catalog covers what the shipped tools already read. A slot lets the
+# operator (or the agent, through create_credential_slot) declare a credential the
+# catalog does not cover, with the same descriptive fields, so Settings can render
+# it identically instead of showing a bare key box.
+@app.get("/api/credential-slots")
+async def list_credential_slots(request: Request, _: str = Depends(require_session)):
+    store: CredentialStore = request.app.state.credentials
+    return {"slots": store.list_slots()}
+
+
+@app.post("/api/credential-slots", status_code=201)
+async def create_credential_slot(body: CredentialSlotCreate, request: Request,
+                                 _: str = Depends(require_session)):
+    """Add a credential slot. Rejects keys that collide or are malformed."""
+    store: CredentialStore = request.app.state.credentials
+    try:
+        slot = store.add_slot(
+            key=body.key, label=body.label, help_text=body.help, url=body.url,
+            group=body.group, scope=body.scope, secret=body.secret,
+            placeholder=body.placeholder, required=body.required)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    request.app.state.store.emit(None, None, None, "credential.slot_added",
+                                 summary=f"Credential slot added: {slot['key']}")
+    return {"ok": True, "slot": slot}
+
+
+@app.delete("/api/credential-slots/{key}")
+async def delete_credential_slot(key: str, request: Request,
+                                 _: str = Depends(require_session)):
+    """Remove a slot and any value stored for it. Built-ins cannot be removed."""
+    store: CredentialStore = request.app.state.credentials
+    if key in CATALOG_BY_KEY:
+        raise HTTPException(status_code=400,
+                            detail=f"{key} is a built-in credential and cannot be removed")
+    if not store.remove_slot(key):
+        raise HTTPException(status_code=404, detail="slot not found")
+    request.app.state.store.emit(None, None, None, "credential.slot_removed",
+                                 summary=f"Credential slot removed: {key}")
+    return {"ok": True, "key": key}
 
 
 # ==================== payments (UPI, money in only) ====================

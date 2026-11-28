@@ -24,7 +24,7 @@ from .business import (ToolBusinessModel, ToolDraftCommunication, ToolInventoryT
 from .outbound import (ToolPublishSite, ToolSendEmail, ToolPurchaseOrder,
                        ToolRegisterBusiness)
 from .connectors import (ToolPushToGithub, ToolDeployRender, ToolWordpressPublish,
-                         ToolConnectorStatus)
+                         ToolConnectorStatus, ToolRequestCredential)
 from .marketing import (ToolResearchAds, ToolSocialInsights, ToolLaunchAdCampaign,
                          ToolFindBuyers)
 
@@ -43,7 +43,7 @@ _ALL: list[Tool] = [
     ToolPublishSite(), ToolSendEmail(), ToolPurchaseOrder(), ToolRegisterBusiness(),
     # connectors: put the work live on real services (effects=True, gated)
     ToolPushToGithub(), ToolDeployRender(), ToolWordpressPublish(),
-    ToolConnectorStatus(),
+    ToolConnectorStatus(), ToolRequestCredential(),
     # marketing: find and reach buyers (campaigns are created paused)
     ToolResearchAds(), ToolSocialInsights(), ToolFindBuyers(),
     ToolLaunchAdCampaign(),

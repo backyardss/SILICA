@@ -104,6 +104,25 @@ class CredentialUpdate(BaseModel):
     scope: str = Field(default="project", pattern="^(project|global)$")
 
 
+class CredentialSlotCreate(BaseModel):
+    """Declare a credential slot the built-in catalog does not cover.
+
+    Everything here is descriptive metadata the Settings screen renders: what the
+    slot is for, where to get the value, and whether it is sensitive. The key is
+    normalised to upper snake case and must not collide with a built-in.
+    """
+
+    key: str = Field(min_length=3, max_length=49)
+    label: str = Field(min_length=1, max_length=80)
+    help: str = Field(default="", max_length=400)
+    url: str = Field(default="", max_length=300)
+    group: str = Field(default="Custom", max_length=40)
+    scope: str = Field(default="project", pattern="^(project|global)$")
+    secret: bool = True
+    placeholder: str = Field(default="", max_length=80)
+    required: bool = False
+
+
 class PaymentSetup(BaseModel):
     """First-time UPI setup. The password is stored only as a PBKDF2 hash."""
 

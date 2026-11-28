@@ -19,6 +19,7 @@ import base64
 import hashlib
 import hmac
 import os
+import re
 import secrets
 from typing import Any
 
@@ -134,6 +135,84 @@ CATALOG: list[dict[str, Any]] = [
 ]
 
 CATALOG_BY_KEY = {c["key"]: c for c in CATALOG}
+
+# Where each built-in credential is created, so Settings can link straight to the
+# right page instead of only naming the service in prose.
+CATALOG_URLS: dict[str, str] = {
+    "GROQ_API_KEY": "https://console.groq.com/keys",
+    "GEMINI_API_KEY": "https://aistudio.google.com/apikey",
+    "CEREBRAS_API_KEY": "https://cloud.cerebras.ai",
+    "MISTRAL_API_KEY": "https://console.mistral.ai/api-keys",
+    "GITHUB_MODELS_TOKEN": "https://github.com/settings/tokens",
+    "OPENROUTER_API_KEY": "https://openrouter.ai/keys",
+    "OPENAI_API_KEY": "https://platform.openai.com/api-keys",
+    "GITHUB_TOKEN": "https://github.com/settings/tokens",
+    "NETLIFY_AUTH_TOKEN": "https://app.netlify.com/user/applications",
+    "RENDER_API_KEY": "https://dashboard.render.com/u/settings#api-keys",
+    "WORDPRESS_APP_PASSWORD": "https://wordpress.com/me/security",
+    "BRAVE_API_KEY": "https://api.search.brave.com/app/keys",
+    "TAVILY_API_KEY": "https://app.tavily.com/home",
+    "SERPER_API_KEY": "https://serper.dev/api-key",
+    "META_ACCESS_TOKEN": "https://developers.facebook.com/tools/explorer/",
+}
+
+# Example value shown as a placeholder, so an empty field is still informative.
+CATALOG_PLACEHOLDERS: dict[str, str] = {
+    "GROQ_API_KEY": "gsk_…",
+    "GEMINI_API_KEY": "AIza…",
+    "GITHUB_MODELS_TOKEN": "ghp_… or github_pat_…",
+    "GITHUB_TOKEN": "ghp_… (needs the repo scope)",
+    "OPENAI_API_KEY": "sk-…",
+    "OPENAI_BASE_URL": "https://api.example.com/v1",
+    "OPENAI_MODEL": "llama-3.3-70b",
+    "SMTP_HOST": "smtp.gmail.com",
+    "SMTP_PORT": "587",
+    "SMTP_USER": "you@example.com",
+    "SMTP_FROM": "you@example.com",
+    "META_AD_ACCOUNT_ID": "act_1234567890",
+    "WORDPRESS_URL": "https://myshop.wordpress.com",
+    "WORDPRESS_USER": "your-username",
+}
+
+# Shape checks, applied before a value is saved. Only format is checked - the
+# value is never sent anywhere, so an unlisted provider is not rejected.
+_KEY_PATTERNS = {
+    "GITHUB_TOKEN": r"^(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})$",
+    "GITHUB_MODELS_TOKEN": r"^(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})$",
+    "GROQ_API_KEY": r"^gsk_[A-Za-z0-9]{20,}$",
+    "OPENAI_API_KEY": r"^sk-[A-Za-z0-9_\-]{20,}$",
+    "SMTP_PORT": r"^\d{1,5}$",
+    "META_AD_ACCOUNT_ID": r"^act_\d+$",
+    "OPENAI_BASE_URL": r"^https?://\S+$",
+    "WORDPRESS_URL": r"^https?://\S+$",
+}
+
+# Keys that are configuration rather than secrets: shown as plain text so the
+# operator can read what is stored (a model name is useless if masked forever).
+_PLAIN_KEYS = {"OPENAI_BASE_URL", "OPENAI_MODEL", "SMTP_HOST", "SMTP_PORT",
+               "SMTP_USER", "SMTP_FROM", "WORDPRESS_URL", "WORDPRESS_USER",
+               "META_AD_ACCOUNT_ID", "META_PAGE_ID", "IG_USER_ID"}
+
+# A custom slot's key must look like an environment variable, and must not be
+# able to collide with the process environment or a built-in name.
+_SLOT_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{2,48}$")
+
+
+def validate_key(key: str) -> str:
+    """Normalise and check a key the operator typed. Raises ValueError."""
+    k = (key or "").strip().upper().replace(" ", "_")
+    if not _SLOT_KEY_RE.match(k):
+        raise ValueError("use 3-49 characters: A-Z, 0-9 and underscore, starting "
+                         "with a letter (e.g. SHOPIFY_TOKEN)")
+    return k
+
+
+def validate_value(key: str, value: str) -> str | None:
+    """Return an error message if a value clearly has the wrong shape."""
+    pattern = _KEY_PATTERNS.get(key)
+    if pattern and value and not re.match(pattern, value):
+        return f"{key} does not look right for this provider"
+    return None
 
 
 def _derive_key() -> bytes:
@@ -275,7 +354,7 @@ class CredentialStore:
     def status(self, project_id: str = "") -> dict[str, dict[str, Any]]:
         """Per-credential state for the UI. Never includes a value, only a mask."""
         out: dict[str, dict[str, Any]] = {}
-        for item in CATALOG:
+        for item in self.every_item():
             key = item["key"]
             src = self.source(project_id, key)
             value = self.get(project_id, key) if src != "none" else ""
@@ -288,4 +367,59 @@ class CredentialStore:
 
     def for_project(self, project_id: str) -> dict[str, str]:
         """Every credential resolvable for a project, for tool use."""
-        return {item["key"]: self.get(project_id, item["key"]) for item in CATALOG}
+        return {item["key"]: self.get(project_id, item["key"])
+                for item in self.every_item()}
+
+    # -- operator-defined slots -------------------------------------------
+    def list_slots(self) -> list[dict[str, Any]]:
+        rows = self.db.query(
+            "SELECT * FROM credential_slots ORDER BY grp, label")
+        return [{**dict(r), "secret": bool(r["secret"]),
+                 "required": bool(r["required"])} for r in rows]
+
+    def add_slot(self, *, key: str, label: str, help_text: str, url: str,
+                 group: str, scope: str, secret: bool, placeholder: str,
+                 required: bool) -> dict[str, Any]:
+        """Declare a new slot. Raises ValueError if the key is unusable."""
+        k = validate_key(key)
+        if k in CATALOG_BY_KEY:
+            raise ValueError(f"{k} is already a built-in credential")
+        if self.db.one("SELECT 1 FROM credential_slots WHERE key=?", (k,)):
+            raise ValueError(f"{k} already exists")
+        if not (label or "").strip():
+            raise ValueError("a label is required")
+        if scope not in ("project", "global"):
+            raise ValueError("scope must be 'project' or 'global'")
+        self.db.execute(
+            "INSERT INTO credential_slots(key,label,help,url,grp,scope,secret,"
+            "placeholder,required,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (k, label.strip(), (help_text or "").strip(), (url or "").strip(),
+             (group or "Custom").strip() or "Custom", scope, 1 if secret else 0,
+             (placeholder or "").strip(), 1 if required else 0, _now()))
+        return self.db.one("SELECT * FROM credential_slots WHERE key=?", (k,))  # type: ignore[return-value]
+
+    def remove_slot(self, key: str) -> bool:
+        """Delete a slot and any value stored for it, in both scopes."""
+        if not self.db.one("SELECT 1 FROM credential_slots WHERE key=?", (key,)):
+            return False
+        self.db.execute("DELETE FROM credential_slots WHERE key=?", (key,))
+        self.db.execute("DELETE FROM credentials WHERE key=?", (key,))
+        return True
+
+    def every_item(self) -> list[dict[str, Any]]:
+        """The built-in catalog plus operator-defined slots, in one shape."""
+        items: list[dict[str, Any]] = []
+        for c in CATALOG:
+            items.append({**c,
+                          "url": CATALOG_URLS.get(c["key"], ""),
+                          "placeholder": CATALOG_PLACEHOLDERS.get(c["key"], ""),
+                          "secret": c["key"] not in _PLAIN_KEYS,
+                          "custom": False, "required": False})
+        for s in self.list_slots():
+            items.append({
+                "key": s["key"], "label": s["label"], "scope": s["scope"],
+                "group": s["grp"], "free": True, "help": s["help"],
+                "unlocks": [], "url": s["url"], "placeholder": s["placeholder"],
+                "secret": s["secret"], "custom": True, "required": s["required"],
+            })
+        return items
