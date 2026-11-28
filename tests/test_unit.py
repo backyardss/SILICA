@@ -2974,3 +2974,27 @@ def test_android_shell_keeps_recovery_paths_and_same_origin_guard():
     assert src.count("setWebChromeClient") == 1
     assert "onShowFileChooser" in src
     assert "onActivityResult" in src
+
+
+def test_mobile_css_keeps_phone_layout_safe():
+    """Guards the Android layout fixes.
+
+    Measured live at 360px: the topbar forced the document to 443px, so Android
+    zoomed the whole app out (everything looked tiny), and provider rows clipped
+    their text by up to 84px.
+    """
+    from pathlib import Path
+    css = (Path(__file__).resolve().parent.parent /
+           "app" / "static" / "css" / "app.css").read_text()
+
+    # A flex child must be allowed to shrink, or long text widens the page.
+    assert "min-width: 0" in css
+    assert ".brand-block" in css and "min-width: 0" in css.split(".brand-block")[1].split("}")[0]
+
+    # Inputs below 16px make Android Chrome zoom on focus.
+    assert "font-size: 16px" in css
+    slot = css.split("#slot-form input[type=\"text\"]")[1].split("}")[0]
+    assert "font-size: 16px" in slot, "slot form inputs must not drop below 16px"
+
+    # Provider rows must wrap rather than overflow their card.
+    assert ".provider-row > .grow" in css

@@ -383,6 +383,7 @@ function showLogin(configured) {
 function showOfflineMode(err) {
   $("#login-screen").style.display = "none";
   $("#app").style.display = "flex";
+  $("#app").style.flexDirection = "column";
   state.authed = false;
   $("#offline-banner").style.display = "block";
   const t = $("#offline-text");
@@ -399,6 +400,7 @@ async function enterApp() {
   clearOfflineMode();
   $("#login-screen").style.display = "none";
   $("#app").style.display = "flex";
+  $("#app").style.flexDirection = "column";
   await syncNow(false);
   await refreshHealth();
   await loadProjects();

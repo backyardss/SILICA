@@ -26,7 +26,7 @@ p { margin: 6px 0; }
 a { color: var(--accent-2); }
 .muted { color: var(--muted); }
 .small { font-size: 0.85rem; }
-.grow { flex: 1; min-width: 0; }
+.grow { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .row { display: flex; align-items: center; gap: 8px; }
 /* Long unbroken strings (URLs, tokens, UPI IDs) must wrap, not push the layout wide. */
 .card, .preview, .approval-args dd, .event, .finding, .task { overflow-wrap: anywhere; }
@@ -39,6 +39,11 @@ a { color: var(--accent-2); }
 .login-card { background: var(--panel); padding: 24px; border-radius: var(--radius);
   width: 100%; max-width: 400px; border: 1px solid var(--line); }
 .login-card input { width: 100%; margin: 12px 0; }
+
+/* The shell is toggled to display:flex by app.js. Without an explicit column
+   direction it lays the topbar, views and nav out side by side, which pushed the
+   page far wider than the phone and made Android zoom everything out. */
+#app { flex-direction: column; min-height: 100vh; }
 
 /* ---------- layout ---------- */
 .topbar { position: sticky; top: 0; z-index: 20; display: flex; align-items: center;
@@ -58,13 +63,19 @@ a { color: var(--accent-2); }
   padding-bottom: env(safe-area-inset-bottom); }
 .nav-btn { flex: 1; background: none; border: none; color: var(--muted); padding: 8px 4px 10px;
   font-size: 0.72rem; font-weight: 600; cursor: pointer; display: flex; flex-direction: column;
-  align-items: center; gap: 2px; min-height: 48px; justify-content: center; }
+  align-items: center; gap: 2px; min-height: 48px; justify-content: center;
+  /* The bar sits over scrolling content; taps must land on the button, not on
+     whatever card happens to be underneath it. */
+  touch-action: manipulation; }
 .nav-btn.active { color: var(--accent); box-shadow: inset 0 2px 0 var(--accent); }
 .nav-ico { font-size: 1.15rem; line-height: 1; }
 
 /* ---------- forms ---------- */
+/* 16px is not a style choice: Android Chrome zooms the page whenever a focused
+   input is smaller than 16px, which leaves the user looking at a half-screen. */
 input, textarea, select { width: 100%; background: var(--panel-2); color: var(--text);
-  border: 1px solid var(--line); border-radius: 10px; padding: 10px; font: inherit; margin: 6px 0; }
+  border: 1px solid var(--line); border-radius: 10px; padding: 10px; font: inherit;
+  font-size: 16px; margin: 6px 0; }
 textarea { resize: vertical; }
 label.row { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
 input[type="checkbox"] { width: auto; }
@@ -116,6 +127,14 @@ input[type="checkbox"] { width: auto; }
 /* Two-column field layout for the credential-slot form. Collapses to one column
    on a phone, where two 50% inputs would be unusable. */
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+/* ---------- provider rows ----------
+   Each provider is a text block plus small action buttons. On a phone the block
+   must claim a full row and wrap, or it overflows its card and the note is
+   clipped mid-word. */
+.provider-row { align-items: flex-start; }
+.provider-row > .grow { flex: 1 1 100%; overflow-wrap: anywhere; }
+.provider-row .btn.tiny { flex: none; }
+
 @media (max-width: 560px) { .grid2 { grid-template-columns: 1fr; } }
 #slot-form label { display: block; margin-top: 8px; }
 #slot-form label.row { display: flex; align-items: center; }
@@ -123,7 +142,7 @@ input[type="checkbox"] { width: auto; }
 #slot-form input:not([type]), #slot-form select {
   width: 100%; margin-top: 4px; background: var(--panel-2); color: var(--text);
   border: 1px solid var(--line); border-radius: 8px; padding: 9px 10px;
-  font: inherit; font-size: 0.9rem; }
+  font: inherit; font-size: 16px; }
 #slot-form input[type="checkbox"] { width: 18px; height: 18px; margin: 0; }
 
 .preview { background: #0a0f1e; border: 1px solid var(--line); border-radius: 10px;
@@ -166,8 +185,14 @@ details summary { cursor: pointer; color: var(--muted); }
 .login-help { margin-top: 14px; }
 .login-help summary { color: var(--accent-2); }
 
-.brand-block { display: flex; flex-direction: column; line-height: 1.1; }
-.brand-sub { font-size: 0.6rem; letter-spacing: 0.12em; color: var(--muted); font-weight: 600; }
+.brand-block { display: flex; flex-direction: column; line-height: 1.1; min-width: 0; }
+/* The control rows must never force the page wider than the phone: a viewport
+   wider than the screen makes Android zoom the whole app out, which is what makes
+   every control feel too small to tap. */
+.topbar { row-gap: 6px; }
+.topbar .brand { white-space: nowrap; }
+.brand-sub { font-size: 0.6rem; letter-spacing: 0.12em; color: var(--muted); font-weight: 600;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sync-pill { font-size: 0.68rem; padding: 2px 8px; border-radius: 999px; font-weight: 700;
   background: var(--panel-2); color: var(--muted); border: 1px solid var(--line); white-space: nowrap; }
 .sync-pill.ok { color: var(--ok); border-color: #1c5a45; }
@@ -231,3 +256,22 @@ details summary { cursor: pointer; color: var(--muted); }
 .btn:focus-visible, .nav-btn:focus-visible, .tile:focus-visible, .link-btn:focus-visible {
   outline: 2px solid var(--accent); outline-offset: 2px; }
 
+
+/* Tool rows put a description, badges and a toggle in one flex row. On a phone
+   the text must wrap instead of squeezing the toggle off the card. */
+.tool { flex-wrap: wrap; }
+.tool > .grow { flex: 1 1 100%; }
+.tool > .switch { flex: none; margin-left: auto; }
+.tool .small { overflow-wrap: anywhere; }
+
+/* Thumb-sized controls. 44px is the practical minimum for a reliable tap on a
+   phone; .tiny is for pointer precision on desktop, so it is enlarged on touch. */
+@media (max-width: 560px) {
+  .btn, .btn.tiny { min-height: 44px; }
+  .btn.tiny { padding: 8px 12px; }
+  input:not([type="checkbox"]), select, textarea { min-height: 44px; }
+  /* Checkboxes are tap targets too: 13px is unhittable with a thumb. The
+     #slot-form rule below outranks a plain selector, so match it here. */
+  input[type="checkbox"], #slot-form input[type="checkbox"] {
+    width: 26px; height: 26px; min-width: 26px; min-height: 26px; flex: none; margin: 0 4px; }
+}
