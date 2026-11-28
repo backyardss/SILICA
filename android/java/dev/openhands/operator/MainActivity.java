@@ -45,6 +45,8 @@ public class MainActivity extends Activity {
     private LinearLayout errorPanel;
     private String serverUrl;
     private ValueCallback<Uri[]> fileCallback;
+    /** True when the main frame failed, so onPageFinished must not hide the error. */
+    private boolean loadFailed;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -85,6 +87,10 @@ public class MainActivity extends Activity {
         input.setHint(getString(R.string.settings_hint));
         input.setInputType(InputType.TYPE_TEXT_VARIATION_URI);
         input.setSingleLine(true);
+        if (serverUrl != null && !serverUrl.isEmpty()) {
+            input.setText(serverUrl);
+            input.setSelection(input.getText().length());
+        }
         root.addView(input);
 
         Button save = new Button(this);
@@ -102,6 +108,17 @@ public class MainActivity extends Activity {
         root.addView(save);
 
         setContentView(root);
+    }
+
+    /** Returns "scheme://host[:port]" so two URLs can be compared by origin. */
+    private static String originOf(String url) {
+        if (url == null) return null;
+        Uri u = Uri.parse(url.trim());
+        String scheme = u.getScheme();
+        String host = u.getHost();
+        if (scheme == null || host == null) return null;
+        int port = u.getPort();
+        return scheme.toLowerCase() + "://" + host.toLowerCase() + (port > 0 ? ":" + port : "");
     }
 
     /** Accepts "example.com" as well as a full URL, and strips a trailing slash. */
@@ -141,6 +158,13 @@ public class MainActivity extends Activity {
         // input, and without this a WebView silently does nothing when you tap it.
         web.setWebChromeClient(new WebChromeClient() {
             @Override
+            public void onProgressChanged(WebView view, int newProgress) {
+                // Any real progress means the main frame did load, so a later
+                // onPageFinished can safely clear the error panel.
+                if (newProgress > 20) loadFailed = false;
+            }
+
+            @Override
             public boolean onShowFileChooser(WebView view,
                                              ValueCallback<Uri[]> callback,
                                              FileChooserParams params) {
@@ -168,20 +192,38 @@ public class MainActivity extends Activity {
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri u = request.getUrl();
                 // Keep our own origin inside the app; send everything else to the browser.
-                if (u.toString().startsWith(serverUrl)) return false;
+                // Compare origins rather than raw prefixes: "https://host.evil.com"
+                // starts with "https://host", so a prefix test would keep hostile
+                // links inside the app, and a typed URL without a scheme would be
+                // treated as foreign and kicked out to the browser.
+                if (sameOrigin(u)) return false;
                 startActivity(new Intent(Intent.ACTION_VIEW, u));
                 return true;
             }
 
+            private boolean sameOrigin(Uri u) {
+                String origin = originOf(serverUrl);
+                return origin != null && origin.equals(originOf(u.toString()));
+            }
+
             @Override
             public void onPageFinished(WebView view, String url) {
+                // A failed load still ends with onPageFinished, so only clear the
+                // error panel for a page that actually rendered something. Otherwise
+                // this hides the message and the "Change server address" button,
+                // leaving a blank screen with no way out.
+                if (loadFailed) return;
                 errorPanel.setVisibility(View.GONE);
                 web.setVisibility(View.VISIBLE);
             }
 
             @Override
             public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
-                if (request.isForMainFrame()) showError();
+                // Sub-resource failures (one icon, one API call) must not blank the app.
+                if (request.isForMainFrame()) {
+                    loadFailed = true;
+                    showError();
+                }
             }
         });
 
@@ -223,6 +265,7 @@ public class MainActivity extends Activity {
         Button retry = new Button(this);
         retry.setText(getString(R.string.retry));
         retry.setOnClickListener(v -> {
+            loadFailed = false;
             errorPanel.setVisibility(View.GONE);
             web.setVisibility(View.VISIBLE);
             web.reload();

@@ -11,12 +11,12 @@
 #   export GITHUB_TOKEN=ghp_xxx          # token with "repo" scope (classic)
 #   ./scripts/push_to_repo.sh [owner/repo] [branch]
 #
-# Defaults: owner/repo = anhsul-web/Cons, branch = ai-business-operator
+# Defaults: owner/repo = backyardss/SILICA, branch = ai-business-operator
 #
 # This pushes a branch only. It does not open a pull request.
 set -euo pipefail
 
-REPO="${1:-anhsul-web/Cons}"
+REPO="${1:-backyardss/SILICA}"
 BRANCH="${2:-ai-business-operator}"
 : "${GITHUB_TOKEN:?Set GITHUB_TOKEN to a token that can write to ${REPO}}"
 

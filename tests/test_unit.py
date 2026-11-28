@@ -2920,3 +2920,57 @@ def test_request_credential_tool_declares_slot_and_queues_one_action():
     asyncio.run(tool.run(args, ctx))
     actions = store.list_human_actions(pid)
     assert sum("QuickBooks" in a["title"] for a in actions) == 1
+
+
+def test_placeholder_content_is_detected_so_a_template_is_not_shipped_as_a_report():
+    """A model-authored write_file whose content is a self-instruction is unfilled.
+
+    Live failure: a research task finished "completed" with a file containing
+    "What is a minimum order quantity (MOQ)?\n\n[Write a concise definition...]".
+    The step succeeded, so nothing downstream noticed the report was a template.
+    """
+    from app.orchestrator import _is_placeholder_content as placeholder
+
+    assert placeholder("")
+    assert placeholder(
+        "What is a minimum order quantity (MOQ)?\n\n"
+        "[Write a concise definition based on the fetched source. Include an inline "
+        "citation with the source title and URL.]")
+    assert placeholder("Write the summary here\nAdd the citation below")
+
+
+def test_genuine_report_content_is_not_mistaken_for_a_placeholder():
+    from app.orchestrator import _is_placeholder_content as placeholder
+
+    real = ("# MOQ\n\nA minimum order quantity is the smallest quantity a supplier "
+            "will sell. See [Alibaba](https://example.com/moq). MOQ covers setup costs.")
+    assert not placeholder(real)
+    assert not placeholder("## Findings\n\nGrowth was 12% (https://statista.com/x).\n\n"
+                           "- Validate with a 50-unit test order.")
+
+
+def test_android_shell_keeps_recovery_paths_and_same_origin_guard():
+    """The APK is a thin WebView, so these three things must stay true.
+
+    Live failure: the app showed a blank screen because onPageFinished cleared the
+    error panel after a failed load, hiding the only "change server" button.
+    """
+    from pathlib import Path
+
+    src = (Path(__file__).resolve().parent.parent / "android" / "java" /
+           "dev" / "openhands" / "operator" / "MainActivity.java").read_text()
+
+    # A failed main-frame load must not be able to hide the error panel.
+    assert "loadFailed" in src
+    finished = src[src.index("public void onPageFinished"):]
+    finished = finished[:finished.index("onReceivedError")]
+    assert "if (loadFailed) return;" in finished
+
+    # Same-origin is compared by origin, not string prefix.
+    assert "startsWith(serverUrl)" not in src
+    assert "originOf" in src and "sameOrigin" in src
+
+    # Backup restore needs the file chooser, and only one chrome client may be set.
+    assert src.count("setWebChromeClient") == 1
+    assert "onShowFileChooser" in src
+    assert "onActivityResult" in src

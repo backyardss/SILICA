@@ -136,14 +136,11 @@ otherwise block-buffered when redirected to a file.
   still running.
 - The acceptance H4/H5 checks look for secret *values*, not the words "token"/"api_key",
   because `completion_tokens` and a form field name are not leaks.
-- **The in-container `GITHUB_TOKEN` cannot push to `anhsul-web/Cons`.** It is a GitHub App
-  installation token (no OAuth scopes; `x-oauth-scopes` is empty). It authenticates as the
-  user `anhsul-web` and can push to five other repos, but `Cons` returns **404 on read** and
-  **403 "Write access to repository not granted" on push** — the app is simply not installed
-  on that repo. `POST /user/repos` also fails with "Resource not accessible by integration".
-  So a push to `Cons` must be run outside the container with a token that has `repo` scope;
-  `scripts/push_to_repo.sh` is written for exactly that. Do not report the branch as pushed
-  when the push returned 403.
+- **The in-container credentials cannot push to GitHub.** `GITHUB_TOKEN` is empty and
+  `OH_GIT_CREDENTIAL_ACCESS_TOKEN_GITHUB` is a sandbox JWT (`401`), so a push needs an
+  operator-supplied PAT with `repo` scope. See "GitHub remote for this project" for the
+  working command and the verification that the branch and APK actually landed. Do not
+  report a branch as pushed unless the push returned success and the remote SHA was read back.
 - A model-planned task once looped forever emitting `task.state → running`. The cause was
   a step that depended on its own id, so `next_eligible_step` always returned `None` while
   the loop re-set the state. Both the planner and the store now prevent it, and the worker
@@ -370,44 +367,31 @@ before the later bindings ran.
 
 ## GitHub remote for this project
 
-The `cons` remote (`https://github.com/anhsul-web/Cons.git`) is not writable: it returns
-`404` as a repo and `403 Write access to repository not granted` on push, so `Cons` does
-not exist or the token has no access. The provided `GITHUB_TOKEN` belongs to
-`anhsul-web` and can only push to five existing **public** repos
-(`content-ops-starter`, `Go`, `New-both`, `Prototype-`, `Unicontrol-`); it cannot create
-repos (`Resource not accessible by integration`). Publishing this private platform to a
-public repo is a disclosure, so it is not done without explicit approval.
+**The repo is `backyardss/SILICA`** (renamed from `anhsul-web/Cons`, account renamed
+`anhsul-web` -> `backyardss`). The `cons` remote points at SILICA. Pushing works with the
+operator-supplied classic PAT that has `repo` scope:
 
-Re-verified later: still blocked. `GET /repos/anhsul-web/Cons` returns `404`, push returns
-`403`, repo creation returns `403`, and the `credential.helper` (the
-`OH_GIT_CREDENTIAL_ACCESS_TOKEN_GITHUB` path) returns `401 Bad credentials`. So the only
-route is a repo the operator creates and grants the token access to.
+```bash
+git push https://backyardss:<PAT>@github.com/backyardss/SILICA.git \
+  feat/operator-autonomy:feat/operator-autonomy
+```
 
-Diagnosed again when asked to push to a public repo: **the token is read-only.** It
-authenticates as `anhsul-web` (type `User`, so it is an App installation token, not a
-classic PAT - classic tokens report their scopes in `x-oauth-scopes`, and this one returns
-an empty value plus `allows_permissionless_access=true`). Write probes all return
-`403 Resource not accessible by integration`:
+Verified 2026-11-28: `POST`-less push of `cfa8bda` succeeded, then the APK was downloaded
+back from `raw.githubusercontent.com` and matched the local build byte-for-byte
+(`sha256 02af8ed2…`). No PR was opened, per instruction.
 
-| Probe | Result |
-|---|---|
-| `PUT /repos/anhsul-web/New-both/contents/.probe.txt` | 403 |
-| `PUT /repos/anhsul-web/content-ops-starter/contents/.probe.txt` | 403 |
-| `POST /user/repos` (create) | 403 |
-| `POST /gists` | 403 |
-| `git push` over HTTPS, token in URL | `403 Permission to anhsul-web/New-both.git denied to anhsul-web` |
-| `git push` via `credential.helper` | same 403 |
+### Why the in-container token cannot do it
 
-So the API can read but not write, and the git transport is refused outright. A repo being
-*listed* with `permissions.push: true` in `/user/repos` does not mean the token can push to
-it - that field describes the authenticated user, not the token's granted scopes. The
-failure reads as a repo-permission problem and is actually a token-scope problem; that
-misreading cost a round trip, so check write with a real `PUT` probe before blaming the repo.
+`GITHUB_TOKEN` is **empty** (`len=0`) in this environment, and
+`OH_GIT_CREDENTIAL_ACCESS_TOKEN_GITHUB` is a **sandbox JWT** (`eyJh…`), not a GitHub
+credential: `api.github.com/user` returns `401` and git returns *"Invalid username or
+token"*. `gh auth status` reports not logged in. So a push needs a real PAT supplied by
+the operator; there is none to discover.
 
-There is no SSH key in the environment and `gh` reports the same token, so there is no
-alternative auth path. Pushing needs either a token with `Contents: write` on the target
-repo, or the operator running one `git push` themselves (a verified bundle can be made with
-`git bundle create <file> --all`).
+Historically this section recorded `anhsul-web/Cons` as permanently unwritable (`404` on
+read, `403` on push) using an App installation token with empty `x-oauth-scopes`. That
+diagnosis was correct for that token and that repo name, both of which no longer apply.
+Do not cite it as a current blocker.
 
 
 ## Self-improvement: proposing and loading generated tools

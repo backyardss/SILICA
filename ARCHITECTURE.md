@@ -27,7 +27,7 @@ with JSON bodies and CORS. This lets the phone reach a real backend during devel
 
 | Credential | Status | Usable for |
 |---|---|---|
-| `GITHUB_TOKEN` | present, **read-only** (`x-oauth-scopes:` empty; repo create → 403; identity `anhsul-web`) | reading public repos, GitHub API reads only |
+| `GITHUB_TOKEN` | **empty** in-container; the git credential var is a sandbox JWT (`401`). Pushing needs an operator PAT for `repo` scope. | reads only; pushes are run by `scripts/push_to_repo.sh` with an operator token |
 | `OPENHANDS_API_KEY` | present | OpenHands cloud API; **not** for this app's runtime |
 | OpenHands managed LLM proxy | present (`llm-proxy.app.all-hands.dev`, profile key encrypted, requires `X-Session-API-Key`) | **development only** — it is OpenHands' own proxy and is not part of the delivered app |
 

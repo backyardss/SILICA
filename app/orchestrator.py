@@ -31,6 +31,30 @@ from .store import Store
 from .tools import Registry
 from .tools.base import Tool, ToolContext
 
+def _is_placeholder_content(content: str) -> bool:
+    """True when a model wrote an instruction to itself instead of an answer.
+
+    A planner sometimes emits a `write_file` step whose "content" is the task
+    restated plus a bracketed directive ("[Write a concise definition...]"). The
+    file is then a template, not a report, but the step reports success and the
+    task looks complete. Treat that as unfilled so `compose_report` runs instead.
+    """
+    text = content.strip()
+    if not text:
+        return True
+    if len(text) > 600:
+        return False
+    bracketed = re.findall(r"\[[^\]]{15,}\]", text)
+    if bracketed:
+        return True
+    directive = re.search(
+        r"\b(write|include|insert|fill in|replace|add|provide|summari[sz]e|cite)\b"
+        r"[^.\n]{0,60}\b(here|below|this section)\b", text, re.I)
+    if directive and text.count("\n") >= 1 and not re.search(r"https?://", text):
+        return True
+    return False
+
+
 class Orchestrator:
     def __init__(self, settings: Settings, store: Store, registry: Registry,
                  gateway: ModelGateway, credentials: Any = None):
@@ -491,7 +515,8 @@ class Orchestrator:
             base = project.get("name") or task["command"]
             slug = re.sub(r"[^a-z0-9]+", "-", str(base).lower()).strip("-")[:40] or "site"
             args = json.loads(json.dumps(args).replace("{{SLUG}}", slug))
-        if isinstance(args.get("content"), str) and args["content"] == "{{REPORT}}":
+        if isinstance(args.get("content"), str) and (
+                args["content"] == "{{REPORT}}" or _is_placeholder_content(args["content"])):
             report, sources, generator = await compose_report(
                 task["command"], task.get("kind", "general"),
                 self.store.list_events(task_id=task["id"], limit=400),
